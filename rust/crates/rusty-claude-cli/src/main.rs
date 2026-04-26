@@ -24,9 +24,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use api::{
-    detect_provider_kind, resolve_startup_auth_source, AnthropicClient, AuthSource,
-    ContentBlockDelta, InputContentBlock, InputMessage, MessageRequest, MessageResponse,
-    OutputContentBlock, PromptCache, ProviderClient as ApiProviderClient, ProviderKind,
+    detect_provider_kind, max_tokens_for_model_with_override, provider_preset,
+    provider_preset_for_model, provider_presets, resolve_startup_auth_source, AnthropicClient,
+    AuthSource, ContentBlockDelta, InputContentBlock, InputMessage, MessageRequest,
+    MessageResponse, OutputContentBlock, PromptCache, ProviderApiFormat,
+    ProviderClient as ApiProviderClient, ProviderKind, ProviderPreset,
     StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 
@@ -66,12 +68,12 @@ const DEFAULT_MODEL: &str = "claude-opus-4-6";
 enum ModelSource {
     /// Explicit `--model` / `--model=` CLI flag.
     Flag,
-    /// ANTHROPIC_MODEL environment variable (when no flag was passed).
+    /// `ANTHROPIC_MODEL` environment variable (when no flag was passed).
     Env,
     /// `model` key in `.claw.json` / `.claw/settings.json` (when neither
     /// flag nor env set it).
     Config,
-    /// Compiled-in DEFAULT_MODEL fallback.
+    /// Compiled-in `DEFAULT_MODEL` fallback.
     Default,
 }
 
@@ -147,13 +149,6 @@ impl ModelProvenance {
     }
 }
 
-fn max_tokens_for_model(model: &str) -> u32 {
-    if model.contains("opus") {
-        32_000
-    } else {
-        64_000
-    }
-}
 // Build-time constants injected by build.rs (fall back to static values when
 // build.rs hasn't run, e.g. in doc-test or unusual toolchain environments).
 const DEFAULT_DATE: &str = match option_env!("BUILD_DATE") {
@@ -228,8 +223,10 @@ fn main() {
             // don't need to regex-scrape the prose.
             let kind = classify_error_kind(&message);
             if message.contains("`claw --help`") {
-                eprintln!("[error-kind: {kind}]
-error: {message}");
+                eprintln!(
+                    "[error-kind: {kind}]
+error: {message}"
+                );
             } else {
                 eprintln!(
                     "[error-kind: {kind}]
@@ -245,7 +242,7 @@ Run `claw --help` for usage."
 
 /// #77: Classify a stringified error message into a machine-readable kind.
 ///
-/// Returns a snake_case token that downstream consumers can switch on instead
+/// Returns a `snake_case` token that downstream consumers can switch on instead
 /// of regex-scraping the prose. The classification is best-effort prefix/keyword
 /// matching against the error messages produced throughout the CLI surface.
 fn classify_error_kind(message: &str) -> &'static str {
@@ -279,9 +276,9 @@ fn classify_error_kind(message: &str) -> &'static str {
     }
 }
 
-/// #77: Split a multi-line error message into (short_reason, optional_hint).
+/// #77: Split a multi-line error message into (`short_reason`, `optional_hint`).
 ///
-/// The short_reason is the first line (up to the first newline), and the hint
+/// The `short_reason` is the first line (up to the first newline), and the hint
 /// is the remaining text or `None` if there's no newline. This prevents the
 /// runbook prose from being stuffed into the `error` field that downstream
 /// parsers expect to be the short reason alone.
@@ -331,6 +328,7 @@ fn merge_prompt_with_stdin(prompt: &str, stdin_content: Option<&str>) -> String 
     format!("{prompt}\n\n{trimmed}")
 }
 
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args)? {
@@ -372,7 +370,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             model_flag_raw,
             permission_mode,
             output_format,
-        } => print_status_snapshot(&model, model_flag_raw.as_deref(), permission_mode, output_format)?,
+        } => print_status_snapshot(
+            &model,
+            model_flag_raw.as_deref(),
+            permission_mode,
+            output_format,
+        )?,
         CliAction::Sandbox { output_format } => print_sandbox_status_snapshot(output_format)?,
         CliAction::Prompt {
             prompt,
@@ -406,25 +409,85 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliAction::Acp { output_format } => print_acp_status(output_format)?,
         CliAction::State { output_format } => run_worker_state(output_format)?,
         CliAction::Init { output_format } => run_init(output_format)?,
+        CliAction::Providers {
+            provider_id,
+            output_format,
+        } => match output_format {
+            CliOutputFormat::Text => {
+                println!("{}", render_providers_report(provider_id.as_deref())?);
+            }
+            CliOutputFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&render_providers_json(provider_id.as_deref())?)?
+                );
+            }
+        },
+        CliAction::ProviderActivation {
+            provider_id,
+            model,
+            model_source,
+            dry_run,
+            output_format,
+        } => match output_format {
+            CliOutputFormat::Text => {
+                println!(
+                    "{}",
+                    render_provider_activation_report(&provider_id, &model, model_source, dry_run)?
+                );
+            }
+            CliOutputFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&render_provider_activation_json(
+                        &provider_id,
+                        &model,
+                        model_source,
+                        dry_run
+                    )?)?
+                );
+            }
+        },
+        CliAction::ProviderTest {
+            provider_id,
+            model,
+            model_source,
+            output_format,
+        } => match output_format {
+            CliOutputFormat::Text => {
+                println!(
+                    "{}",
+                    render_provider_test_report(&provider_id, &model, model_source)?
+                );
+            }
+            CliOutputFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&render_provider_test_json(
+                        &provider_id,
+                        &model,
+                        model_source
+                    )?)?
+                );
+            }
+        },
         // #146: dispatch pure-local introspection. Text mode uses existing
         // render_config_report/render_diff_report; JSON mode uses the
         // corresponding _json helpers already exposed for resume sessions.
         CliAction::Config {
             section,
             output_format,
-        } => {
-            match output_format {
-                CliOutputFormat::Text => {
-                    println!("{}", render_config_report(section.as_deref())?);
-                }
-                CliOutputFormat::Json => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&render_config_json(section.as_deref())?)?
-                    );
-                }
+        } => match output_format {
+            CliOutputFormat::Text => {
+                println!("{}", render_config_report(section.as_deref())?);
             }
-        }
+            CliOutputFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&render_config_json(section.as_deref())?)?
+                );
+            }
+        },
         CliAction::Diff { output_format } => match output_format {
             CliOutputFormat::Text => {
                 println!("{}", render_diff_report()?);
@@ -537,6 +600,23 @@ enum CliAction {
     Init {
         output_format: CliOutputFormat,
     },
+    Providers {
+        provider_id: Option<String>,
+        output_format: CliOutputFormat,
+    },
+    ProviderActivation {
+        provider_id: String,
+        model: String,
+        model_source: ProviderActivationModelSource,
+        dry_run: bool,
+        output_format: CliOutputFormat,
+    },
+    ProviderTest {
+        provider_id: String,
+        model: String,
+        model_source: ProviderActivationModelSource,
+        output_format: CliOutputFormat,
+    },
     // #146: `claw config` and `claw diff` are pure-local read-only
     // introspection commands; wire them as standalone CLI subcommands.
     Config {
@@ -581,12 +661,28 @@ enum LocalHelpTopic {
     SystemPrompt,
     DumpManifests,
     BootstrapPlan,
+    Providers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliOutputFormat {
     Text,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderActivationModelSource {
+    Flag,
+    ProviderDefault,
+}
+
+impl ProviderActivationModelSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "flag",
+            Self::ProviderDefault => "provider_default",
+        }
+    }
 }
 
 impl CliOutputFormat {
@@ -627,13 +723,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--help" | "-h"
                 if !rest.is_empty()
-                    && matches!(
-                        rest[0].as_str(),
-                        "prompt"
-                            | "commit"
-                            | "pr"
-                            | "issue"
-                    ) =>
+                    && matches!(rest[0].as_str(), "prompt" | "commit" | "pr" | "issue") =>
             {
                 // `--help` following a subcommand that would otherwise forward
                 // the arg to the API (e.g. `claw prompt --help`) should show
@@ -844,9 +934,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     if let Some(action) = parse_local_help_action(&rest) {
         return action;
     }
-    if let Some(action) =
-        parse_single_word_command_alias(&rest, &model, model_flag_raw.as_deref(), permission_mode_override, output_format)
-    {
+    if let Some(action) = parse_single_word_command_alias(
+        &rest,
+        &model,
+        model_flag_raw.as_deref(),
+        permission_mode_override,
+        output_format,
+    ) {
         return action;
     }
 
@@ -940,6 +1034,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
         }
         "system-prompt" => parse_system_prompt_args(&rest[1..], output_format),
+        "providers" | "provider" => {
+            parse_provider_args(&rest[1..], output_format, &model, model_flag_raw.as_deref())
+        }
         "acp" => parse_acp_args(&rest[1..], output_format),
         "login" | "logout" => Err(removed_auth_surface_error(rest[0].as_str())),
         "init" => Ok(CliAction::Init { output_format }),
@@ -1035,6 +1132,7 @@ fn parse_local_help_action(rest: &[String]) -> Option<Result<CliAction, String>>
         "system-prompt" => LocalHelpTopic::SystemPrompt,
         "dump-manifests" => LocalHelpTopic::DumpManifests,
         "bootstrap-plan" => LocalHelpTopic::BootstrapPlan,
+        "providers" | "provider" => LocalHelpTopic::Providers,
         _ => return None,
     };
     Some(Ok(CliAction::HelpTopic(topic)))
@@ -1103,7 +1201,7 @@ fn parse_single_word_command_alias(
         // where they are wired as pure-local introspection, instead of
         // producing the "is a slash command" guidance. Zero-arg cases
         // reach parse_subcommand too via this None.
-        "config" | "diff" => None,
+        "config" | "diff" | "providers" | "provider" => None,
         other => bare_slash_command_guidance(other).map(Err),
     }
 }
@@ -1117,6 +1215,8 @@ fn bare_slash_command_guidance(command_name: &str) -> Option<String> {
             | "mcp"
             | "skills"
             | "system-prompt"
+            | "providers"
+            | "provider"
             | "init"
             | "prompt"
             | "export"
@@ -1152,6 +1252,158 @@ fn parse_acp_args(args: &[String], output_format: CliOutputFormat) -> Result<Cli
             "unsupported ACP invocation. Use `claw acp`, `claw acp serve`, `claw --acp`, or `claw -acp`.",
         )),
     }
+}
+
+fn parse_provider_args(
+    args: &[String],
+    output_format: CliOutputFormat,
+    selected_model: &str,
+    model_flag_raw: Option<&str>,
+) -> Result<CliAction, String> {
+    match args {
+        [] => Ok(CliAction::Providers {
+            provider_id: None,
+            output_format,
+        }),
+        [subcommand, tail @ ..] if subcommand == "activate" => {
+            parse_provider_activate_args(tail, output_format, selected_model, model_flag_raw)
+        }
+        [subcommand, tail @ ..] if subcommand == "test" => {
+            parse_provider_test_args(tail, output_format, selected_model, model_flag_raw)
+        }
+        [subcommand] if subcommand == "list" => Ok(CliAction::Providers {
+            provider_id: None,
+            output_format,
+        }),
+        [subcommand] if subcommand == "show" => Err(
+            "provider show requires a provider id, e.g. `claw provider show openai`".to_string(),
+        ),
+        [provider_id] => Ok(CliAction::Providers {
+            provider_id: Some(provider_id.clone()),
+            output_format,
+        }),
+        [subcommand, provider_id] if subcommand == "show" => Ok(CliAction::Providers {
+            provider_id: Some(provider_id.clone()),
+            output_format,
+        }),
+        _ => Err(format!(
+            "unexpected provider arguments: {}. Use `claw providers`, `claw provider show <id>`, `claw provider test <id> --model <model>`, or `claw provider activate <id> --model <model>`.",
+            args.join(" ")
+        )),
+    }
+}
+
+fn parse_provider_test_args(
+    args: &[String],
+    output_format: CliOutputFormat,
+    selected_model: &str,
+    model_flag_raw: Option<&str>,
+) -> Result<CliAction, String> {
+    if let Some(arg) = args.get(1) {
+        if arg.starts_with('-') {
+            return Err(format!(
+                "unsupported provider test option `{arg}`. Use `--model <model>`."
+            ));
+        }
+        return Err(format!(
+            "unexpected provider test argument `{arg}`. Use `claw provider test <id> --model <model>`."
+        ));
+    }
+    let (provider_id, model, model_source) =
+        parse_provider_model_selection(args, selected_model, model_flag_raw, "test")?;
+    Ok(CliAction::ProviderTest {
+        provider_id,
+        model,
+        model_source,
+        output_format,
+    })
+}
+
+fn parse_provider_activate_args(
+    args: &[String],
+    output_format: CliOutputFormat,
+    selected_model: &str,
+    model_flag_raw: Option<&str>,
+) -> Result<CliAction, String> {
+    let mut dry_run = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unsupported provider activate option `{other}`. Use `--model <model>` and optional `--dry-run`."
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected provider activate argument `{other}`. Use `claw provider activate <id> --model <model>`."
+                ));
+            }
+        }
+    }
+
+    let (provider_id, model, model_source) =
+        parse_provider_model_selection(args, selected_model, model_flag_raw, "activate")?;
+
+    Ok(CliAction::ProviderActivation {
+        provider_id,
+        model,
+        model_source,
+        dry_run,
+        output_format,
+    })
+}
+
+fn parse_provider_model_selection(
+    args: &[String],
+    selected_model: &str,
+    model_flag_raw: Option<&str>,
+    command_name: &str,
+) -> Result<(String, String, ProviderActivationModelSource), String> {
+    let provider_id = args.first().ok_or_else(|| {
+        format!(
+            "provider {command_name} requires a provider id, e.g. `claw provider {command_name} openai --model openai/gpt-5.5`"
+        )
+    })?;
+    let preset = provider_preset(provider_id).ok_or_else(|| {
+        format!("unknown provider id `{provider_id}`. Run `claw providers` to list built-ins.")
+    })?;
+
+    let (model, model_source) = if model_flag_raw.is_some() {
+        (
+            selected_model.to_string(),
+            ProviderActivationModelSource::Flag,
+        )
+    } else {
+        (
+            preset.default_model.ok_or_else(|| {
+                format!(
+                    "provider {command_name} `{}` requires --model <model> because this provider has no default model",
+                    preset.id
+                )
+            })?
+            .to_string(),
+            ProviderActivationModelSource::ProviderDefault,
+        )
+    };
+
+    validate_provider_activation_model(preset, &model)?;
+    Ok((provider_id.clone(), model, model_source))
+}
+
+fn validate_provider_activation_model(preset: &ProviderPreset, model: &str) -> Result<(), String> {
+    let Some(model_preset) = provider_preset_for_model(model) else {
+        return Err(format!(
+            "model `{model}` does not match any built-in provider routing prefix"
+        ));
+    };
+    if model_preset.id != preset.id {
+        return Err(format!(
+            "model `{model}` routes to provider `{}`, not `{}`",
+            model_preset.id, preset.id
+        ));
+    }
+    Ok(())
 }
 
 fn try_resolve_bare_skill_prompt(cwd: &Path, trimmed: &str) -> Option<String> {
@@ -1286,7 +1538,7 @@ fn omc_compatibility_note_for_unknown_slash_command(name: &str) -> Option<&'stat
 }
 
 fn render_suggestion_line(label: &str, suggestions: &[String]) -> Option<String> {
-    (!suggestions.is_empty()).then(|| format!("  {label:<16} {}", suggestions.join(", "),))
+    (!suggestions.is_empty()).then(|| format!("  {label:<16} {}", suggestions.join(", ")))
 }
 
 fn suggest_slash_commands(input: &str) -> Vec<String> {
@@ -1312,7 +1564,6 @@ fn suggest_closest_term<'a>(input: &str, candidates: &'a [&'a str]) -> Option<&'
     ranked_suggestions(input, candidates).into_iter().next()
 }
 
-
 fn suggest_similar_subcommand(input: &str) -> Option<Vec<String>> {
     const KNOWN_SUBCOMMANDS: &[&str] = &[
         "help",
@@ -1327,6 +1578,8 @@ fn suggest_similar_subcommand(input: &str) -> Option<Vec<String>> {
         "mcp",
         "skills",
         "system-prompt",
+        "providers",
+        "provider",
         "acp",
         "init",
         "export",
@@ -1342,8 +1595,7 @@ fn suggest_similar_subcommand(input: &str) -> Option<Vec<String>> {
             let prefix_match = common_prefix_len(&normalized_input, &normalized_candidate) >= 4;
             let substring_match = normalized_candidate.contains(&normalized_input)
                 || normalized_input.contains(&normalized_candidate);
-            ((distance <= 2) || prefix_match || substring_match)
-                .then_some((distance, *candidate))
+            ((distance <= 2) || prefix_match || substring_match).then_some((distance, *candidate))
         })
         .collect::<Vec<_>>();
     ranked.sort_by(|left, right| left.cmp(right).then_with(|| left.1.cmp(right.1)));
@@ -1362,7 +1614,6 @@ fn common_prefix_len(left: &str, right: &str) -> usize {
         .take_while(|(l, r)| l == r)
         .count()
 }
-
 
 fn looks_like_subcommand_typo(input: &str) -> bool {
     !input.is_empty()
@@ -1456,8 +1707,7 @@ fn validate_model_syntax(model: &str) -> Result<(), String> {
     // Check for spaces (malformed)
     if trimmed.contains(' ') {
         return Err(format!(
-            "invalid model syntax: '{}' contains spaces. Use provider/model format or known alias",
-            trimmed
+            "invalid model syntax: '{trimmed}' contains spaces. Use provider/model format or known alias"
         ));
     }
     // Check provider/model format: provider_id/model_id
@@ -1465,20 +1715,17 @@ fn validate_model_syntax(model: &str) -> Result<(), String> {
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
         // #154: hint if the model looks like it belongs to a different provider
         let mut err_msg = format!(
-            "invalid model syntax: '{}'. Expected provider/model (e.g., anthropic/claude-opus-4-6) or known alias (opus, sonnet, haiku)",
-            trimmed
+            "invalid model syntax: '{trimmed}'. Expected provider/model (e.g., anthropic/claude-opus-4-6) or known alias (opus, sonnet, haiku)"
         );
         if trimmed.starts_with("gpt-") || trimmed.starts_with("gpt_") {
             err_msg.push_str("\nDid you mean `openai/");
             err_msg.push_str(trimmed);
             err_msg.push_str("`? (Requires OPENAI_API_KEY env var)");
-        }
-        else if trimmed.starts_with("qwen") {
+        } else if trimmed.starts_with("qwen") {
             err_msg.push_str("\nDid you mean `qwen/");
             err_msg.push_str(trimmed);
             err_msg.push_str("`? (Requires DASHSCOPE_API_KEY env var)");
-        }
-        else if trimmed.starts_with("grok") {
+        } else if trimmed.starts_with("grok") {
             err_msg.push_str("\nDid you mean `xai/");
             err_msg.push_str(trimmed);
             err_msg.push_str("`? (Requires XAI_API_KEY env var)");
@@ -4268,6 +4515,7 @@ impl LiveCli {
         match result {
             Ok(summary) => {
                 self.replace_runtime(runtime)?;
+                ensure_stream_output_finished(&summary, &mut stdout)?;
                 spinner.finish(
                     "✨ Done",
                     TerminalRenderer::new().color_theme(),
@@ -4321,7 +4569,6 @@ impl LiveCli {
         println!("{final_text}");
         Ok(())
     }
-
 
     fn run_prompt_compact_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
@@ -5440,7 +5687,13 @@ fn print_status_snapshot(
     match output_format {
         CliOutputFormat::Text => println!(
             "{}",
-            format_status_report(&provenance.resolved, usage, permission_mode.as_str(), &context, Some(&provenance))
+            format_status_report(
+                &provenance.resolved,
+                usage,
+                permission_mode.as_str(),
+                &context,
+                Some(&provenance)
+            )
         ),
         CliOutputFormat::Json => println!(
             "{}",
@@ -5608,8 +5861,7 @@ fn format_status_report(
             Some(raw) if raw != model => {
                 format!("\n  Model source     {} (raw: {raw})", p.source.as_str())
             }
-            Some(_) => format!("\n  Model source     {}", p.source.as_str()),
-            None => format!("\n  Model source     {}", p.source.as_str()),
+            Some(_) | None => format!("\n  Model source     {}", p.source.as_str()),
         })
         .unwrap_or_default();
     blocks.extend([
@@ -5858,6 +6110,16 @@ fn render_help_topic(topic: LocalHelpTopic) -> String {
   Formats          text (default), json
   Related          claw doctor · claw status"
             .to_string(),
+        LocalHelpTopic::Providers => "Providers
+  Usage            claw providers [list|<id>] [--output-format <format>]
+  Alias            claw provider show <id>
+  Test             claw provider test <id> --model <model>
+  Activate         claw provider activate <id> --model <model> [--dry-run]
+  Purpose          inspect, statically test, and activate provider routing without printing secret values
+  Output           provider id, API format, credential env var names, default base URL, model aliases, and model prefixes
+  Formats          text (default), json
+  Related          claw config · claw status"
+            .to_string(),
     }
 }
 
@@ -5895,6 +6157,479 @@ fn print_acp_status(output_format: CliOutputFormat) -> Result<(), Box<dyn std::e
             );
         }
     }
+    Ok(())
+}
+
+fn api_format_label(api_format: ProviderApiFormat) -> &'static str {
+    match api_format {
+        ProviderApiFormat::Anthropic => "anthropic",
+        ProviderApiFormat::OpenAiChat => "openai_chat",
+        ProviderApiFormat::OpenAiResponses => "openai_responses",
+    }
+}
+
+fn format_provider_aliases(preset: &ProviderPreset) -> String {
+    if preset.model_aliases.is_empty() {
+        return "<none>".to_string();
+    }
+    preset
+        .model_aliases
+        .iter()
+        .map(|alias| format!("{} -> {}", alias.alias, alias.model))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_provider_prefixes(preset: &ProviderPreset) -> String {
+    if preset.model_prefixes.is_empty() {
+        return "<none>".to_string();
+    }
+    preset.model_prefixes.join(", ")
+}
+
+fn provider_preset_json(preset: &ProviderPreset) -> serde_json::Value {
+    let aliases = preset
+        .model_aliases
+        .iter()
+        .map(|alias| {
+            json!({
+                "alias": alias.alias,
+                "model": alias.model,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    json!({
+        "id": preset.id,
+        "display_name": preset.display_name,
+        "provider_kind": provider_label(preset.provider),
+        "api_format": api_format_label(preset.api_format),
+        "endpoint_path": preset.api_format.endpoint_path(),
+        "auth_env": preset.auth_env,
+        "base_url_env": preset.base_url_env,
+        "default_base_url": preset.default_base_url,
+        "default_model": preset.default_model,
+        "model_aliases": aliases,
+        "model_prefixes": preset.model_prefixes,
+    })
+}
+
+fn render_providers_report(
+    provider_id: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(provider_id) = provider_id {
+        let preset = provider_preset(provider_id).ok_or_else(|| {
+            format!("unknown provider id `{provider_id}`. Run `claw providers` to list built-ins.")
+        })?;
+        return Ok(format!(
+            "Provider
+  Id               {}
+  Name             {}
+  Provider kind    {}
+  API format       {} ({})
+  Auth env         {}
+  Base URL env     {}
+  Default URL      {}
+  Default model    {}
+  Model prefixes   {}
+  Model aliases    {}",
+            preset.id,
+            preset.display_name,
+            provider_label(preset.provider),
+            api_format_label(preset.api_format),
+            preset.api_format.endpoint_path(),
+            preset.auth_env,
+            preset.base_url_env,
+            preset.default_base_url,
+            preset.default_model.unwrap_or("<none>"),
+            format_provider_prefixes(preset),
+            format_provider_aliases(preset)
+        ));
+    }
+
+    let mut lines = vec![format!(
+        "Providers
+  Built-ins        {}
+  Secrets          env var names only; secret values are never read or printed",
+        provider_presets().len()
+    )];
+    for preset in provider_presets() {
+        lines.push(format!(
+            "  {id:<24} {name:<24} api={api:<18} auth={auth:<22} base_url_env={base_env:<22} prefixes={prefixes}",
+            id = preset.id,
+            name = preset.display_name,
+            api = api_format_label(preset.api_format),
+            auth = preset.auth_env,
+            base_env = preset.base_url_env,
+            prefixes = format_provider_prefixes(preset)
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn render_providers_json(
+    provider_id: Option<&str>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    if let Some(provider_id) = provider_id {
+        let preset = provider_preset(provider_id).ok_or_else(|| {
+            format!("unknown provider id `{provider_id}`. Run `claw providers` to list built-ins.")
+        })?;
+        return Ok(json!({
+            "kind": "provider",
+            "secrets": "env_var_names_only",
+            "provider": provider_preset_json(preset),
+        }));
+    }
+
+    let providers = provider_presets()
+        .iter()
+        .map(provider_preset_json)
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "kind": "providers",
+        "count": providers.len(),
+        "secrets": "env_var_names_only",
+        "providers": providers,
+    }))
+}
+
+fn render_provider_activation_report(
+    provider_id: &str,
+    model: &str,
+    model_source: ProviderActivationModelSource,
+    dry_run: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let plan = provider_activation_plan(provider_id, model, model_source, dry_run)?;
+    apply_provider_activation_plan(&plan)?;
+    let target_exists_after = Presence::from_bool(plan.target_config_path.exists());
+    Ok(format!(
+        "Provider Activation
+  Mode             {}
+  Provider         {} ({})
+  Model            {} ({})
+  API format       {} ({})
+  Target config    {}
+  Target scope     {}
+  Config existed   {}
+  Config exists    {}
+  Current model    {}
+  {}   model = \"{}\"
+  Auth env         {} ({})
+  Base URL env     {} ({})
+  Default URL      {}
+  Secrets          env var presence only; values are never printed",
+        plan.mode.label(),
+        plan.provider.display_name,
+        plan.provider.id,
+        plan.model,
+        plan.model_source.as_str(),
+        api_format_label(plan.provider.api_format),
+        plan.provider.api_format.endpoint_path(),
+        plan.target_config_path.display(),
+        plan.target_scope,
+        plan.target_config_presence.yes_no(),
+        target_exists_after.yes_no(),
+        plan.current_model.as_deref().unwrap_or("<none>"),
+        plan.mode.write_label(),
+        plan.model,
+        plan.provider.auth_env,
+        plan.auth_env_presence.as_str(),
+        plan.provider.base_url_env,
+        plan.base_url_env_presence.as_str(),
+        plan.provider.default_base_url
+    ))
+}
+
+fn render_provider_activation_json(
+    provider_id: &str,
+    model: &str,
+    model_source: ProviderActivationModelSource,
+    dry_run: bool,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let plan = provider_activation_plan(provider_id, model, model_source, dry_run)?;
+    apply_provider_activation_plan(&plan)?;
+    let target_exists_after = plan.target_config_path.exists();
+    Ok(json!({
+        "kind": "provider_activation",
+        "mode": plan.mode.as_str(),
+        "writes": plan.mode.writes(),
+        "provider": provider_preset_json(plan.provider),
+        "model": {
+            "selected": plan.model.as_str(),
+            "source": plan.model_source.as_str(),
+            "routes_to_provider": plan.provider.id,
+        },
+        "config": {
+            "target_path": plan.target_config_path.display().to_string(),
+            "target_scope": plan.target_scope,
+            "target_exists": target_exists_after,
+            "target_exists_before": plan.target_config_presence.is_present(),
+            "current_model": plan.current_model.as_deref(),
+            "planned_updates": {
+                "model": plan.model.as_str(),
+            },
+        },
+        "credential": {
+            "env": plan.provider.auth_env,
+            "present": plan.auth_env_presence.is_present(),
+            "value": "not_printed",
+        },
+        "base_url": {
+            "env": plan.provider.base_url_env,
+            "env_present": plan.base_url_env_presence.is_present(),
+            "default": plan.provider.default_base_url,
+        },
+        "secrets": "env_var_presence_only",
+    }))
+}
+
+fn render_provider_test_report(
+    provider_id: &str,
+    model: &str,
+    model_source: ProviderActivationModelSource,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let plan = provider_activation_plan(provider_id, model, model_source, true)?;
+    let config_matches_selected = plan.current_model.as_deref() == Some(plan.model.as_str());
+    let ready = plan.auth_env_presence.is_present();
+    Ok(format!(
+        "Provider Test
+  Result           {}
+  Network          not attempted (static local check)
+  Provider         {} ({})
+  Model            {} ({})
+  API format       {} ({})
+  Config model     {}
+  Config matches   {}
+  Auth env         {} ({})
+  Base URL env     {} ({})
+  Base URL source  {}
+  Default URL      {}
+  Secrets          env var presence only; values are never printed",
+        if ready {
+            "ready"
+        } else {
+            "missing credential env"
+        },
+        plan.provider.display_name,
+        plan.provider.id,
+        plan.model,
+        plan.model_source.as_str(),
+        api_format_label(plan.provider.api_format),
+        plan.provider.api_format.endpoint_path(),
+        plan.current_model.as_deref().unwrap_or("<none>"),
+        Presence::from_bool(config_matches_selected).yes_no(),
+        plan.provider.auth_env,
+        plan.auth_env_presence.as_str(),
+        plan.provider.base_url_env,
+        plan.base_url_env_presence.as_str(),
+        if plan.base_url_env_presence.is_present() {
+            "env var (value not printed)"
+        } else {
+            "default"
+        },
+        plan.provider.default_base_url
+    ))
+}
+
+fn render_provider_test_json(
+    provider_id: &str,
+    model: &str,
+    model_source: ProviderActivationModelSource,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let plan = provider_activation_plan(provider_id, model, model_source, true)?;
+    let config_matches_selected = plan.current_model.as_deref() == Some(plan.model.as_str());
+    let base_url_value = if plan.base_url_env_presence.is_present() {
+        json!("not_printed")
+    } else {
+        json!(plan.provider.default_base_url)
+    };
+    Ok(json!({
+        "kind": "provider_test",
+        "ready": plan.auth_env_presence.is_present(),
+        "network": "not_attempted",
+        "provider": provider_preset_json(plan.provider),
+        "model": {
+            "selected": plan.model.as_str(),
+            "source": plan.model_source.as_str(),
+            "routes_to_provider": plan.provider.id,
+        },
+        "config": {
+            "current_model": plan.current_model.as_deref(),
+            "matches_selected": config_matches_selected,
+            "local_settings_path": plan.target_config_path.display().to_string(),
+            "local_settings_exists": plan.target_config_presence.is_present(),
+        },
+        "credential": {
+            "env": plan.provider.auth_env,
+            "present": plan.auth_env_presence.is_present(),
+            "value": "not_printed",
+        },
+        "base_url": {
+            "env": plan.provider.base_url_env,
+            "env_present": plan.base_url_env_presence.is_present(),
+            "source": if plan.base_url_env_presence.is_present() { "env" } else { "default" },
+            "value": base_url_value,
+        },
+        "secrets": "env_var_presence_only",
+    }))
+}
+
+#[derive(Debug)]
+struct ProviderActivationPlan {
+    provider: &'static ProviderPreset,
+    model: String,
+    model_source: ProviderActivationModelSource,
+    mode: ProviderActivationMode,
+    target_config_path: PathBuf,
+    target_scope: &'static str,
+    target_config_presence: Presence,
+    current_model: Option<String>,
+    auth_env_presence: Presence,
+    base_url_env_presence: Presence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderActivationMode {
+    DryRun,
+    Write,
+}
+
+impl ProviderActivationMode {
+    const fn from_dry_run(dry_run: bool) -> Self {
+        if dry_run {
+            Self::DryRun
+        } else {
+            Self::Write
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DryRun => "dry_run",
+            Self::Write => "write",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::DryRun => "dry-run (no files changed)",
+            Self::Write => "write",
+        }
+    }
+
+    const fn writes(self) -> bool {
+        matches!(self, Self::Write)
+    }
+
+    const fn write_label(self) -> &'static str {
+        match self {
+            Self::DryRun => "Planned writes",
+            Self::Write => "Applied writes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Present,
+    Missing,
+}
+
+impl Presence {
+    fn from_env_var(name: &str) -> Self {
+        Self::from_bool(env::var_os(name).is_some())
+    }
+
+    const fn from_bool(value: bool) -> Self {
+        if value {
+            Self::Present
+        } else {
+            Self::Missing
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+        }
+    }
+
+    const fn yes_no(self) -> &'static str {
+        match self {
+            Self::Present => "yes",
+            Self::Missing => "no",
+        }
+    }
+
+    const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
+fn provider_activation_plan(
+    provider_id: &str,
+    model: &str,
+    model_source: ProviderActivationModelSource,
+    dry_run: bool,
+) -> Result<ProviderActivationPlan, Box<dyn std::error::Error>> {
+    let provider = provider_preset(provider_id).ok_or_else(|| {
+        format!("unknown provider id `{provider_id}`. Run `claw providers` to list built-ins.")
+    })?;
+    validate_provider_activation_model(provider, model)?;
+
+    let cwd = env::current_dir()?;
+    let loader = ConfigLoader::default_for(&cwd);
+    let runtime_config = loader.load()?;
+    let target_config_path = cwd.join(".claw").join("settings.local.json");
+
+    Ok(ProviderActivationPlan {
+        provider,
+        model: model.to_string(),
+        model_source,
+        mode: ProviderActivationMode::from_dry_run(dry_run),
+        target_config_presence: Presence::from_bool(target_config_path.exists()),
+        target_config_path,
+        target_scope: "local",
+        current_model: runtime_config.model().map(ToOwned::to_owned),
+        auth_env_presence: Presence::from_env_var(provider.auth_env),
+        base_url_env_presence: Presence::from_env_var(provider.base_url_env),
+    })
+}
+
+fn apply_provider_activation_plan(
+    plan: &ProviderActivationPlan,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !plan.mode.writes() {
+        return Ok(());
+    }
+    write_provider_activation_settings(&plan.target_config_path, &plan.model)
+}
+
+fn write_provider_activation_settings(
+    path: &Path,
+    model: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut value = match fs::read_to_string(path) {
+        Ok(contents) if contents.trim().is_empty() => Value::Object(Map::new()),
+        Ok(contents) => serde_json::from_str::<Value>(&contents)
+            .map_err(|error| format!("{}: {error}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(error) => return Err(Box::new(error)),
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Err(format!(
+            "{}: top-level settings value must be a JSON object",
+            path.display()
+        )
+        .into());
+    };
+    object.insert("model".to_string(), Value::String(model.to_string()));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&value)?);
+    fs::write(path, rendered)?;
     Ok(())
 }
 
@@ -6045,7 +6780,7 @@ fn render_memory_report() -> Result<String, Box<dyn std::error::Error>> {
             } else {
                 preview
             };
-            lines.push(format!("  {}. {}", index + 1, file.path.display(),));
+            lines.push(format!("  {}. {}", index + 1, file.path.display()));
             lines.push(format!(
                 "     lines={} preview={}",
                 file.content.lines().count(),
@@ -6137,8 +6872,7 @@ fn render_diff_report_for(cwd: &Path) -> Result<String, Box<dyn std::error::Erro
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(cwd)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     if !in_git_repo {
         return Ok(format!(
             "Diff\n  Result           no git repository\n  Detail           {} is not inside a git project",
@@ -6170,8 +6904,7 @@ fn render_diff_json_for(cwd: &Path) -> Result<serde_json::Value, Box<dyn std::er
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(cwd)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     if !in_git_repo {
         return Ok(serde_json::json!({
             "kind": "diff",
@@ -6399,8 +7132,7 @@ fn command_exists(name: &str) -> bool {
     Command::new("which")
         .arg(name)
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|output| output.status.success())
 }
 
 fn write_temp_text_file(
@@ -7310,6 +8042,7 @@ fn build_runtime_with_plugin_state(
             emit_output,
             allowed_tools.clone(),
             tool_registry.clone(),
+            feature_config.plugins().max_output_tokens(),
             progress_reporter,
         )?,
         CliToolExecutor::new(
@@ -7425,11 +8158,13 @@ struct AnthropicRuntimeClient {
     emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
+    max_output_tokens_override: Option<u32>,
     progress_reporter: Option<InternalPromptProgressReporter>,
     reasoning_effort: Option<String>,
 }
 
 impl AnthropicRuntimeClient {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         session_id: &str,
         model: String,
@@ -7437,6 +8172,7 @@ impl AnthropicRuntimeClient {
         emit_output: bool,
         allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
+        max_output_tokens_override: Option<u32>,
         progress_reporter: Option<InternalPromptProgressReporter>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Dispatch to the correct provider at construction time.
@@ -7490,6 +8226,7 @@ impl AnthropicRuntimeClient {
             emit_output,
             allowed_tools,
             tool_registry,
+            max_output_tokens_override,
             progress_reporter,
             reasoning_effort: None,
         })
@@ -7504,6 +8241,7 @@ fn resolve_cli_auth_source() -> Result<AuthSource, Box<dyn std::error::Error>> {
     Ok(resolve_cli_auth_source_for_cwd()?)
 }
 
+#[allow(clippy::result_large_err)]
 fn resolve_cli_auth_source_for_cwd() -> Result<AuthSource, api::ApiError> {
     resolve_startup_auth_source(|| Ok(None))
 }
@@ -7517,7 +8255,10 @@ impl ApiClient for AnthropicRuntimeClient {
         let is_post_tool = request_ends_with_tool_result(&request);
         let message_request = MessageRequest {
             model: self.model.clone(),
-            max_tokens: max_tokens_for_model(&self.model),
+            max_tokens: max_tokens_for_model_with_override(
+                &self.model,
+                self.max_output_tokens_override,
+            ),
             messages: convert_messages(&request.messages),
             system: (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n")),
             tools: self
@@ -7827,6 +8568,17 @@ fn format_context_window_blocked_error(session_id: &str, error: &api::ApiError) 
     lines.push("  Retry            rerun after compacting or reducing the request".to_string());
 
     lines.join("\n")
+}
+
+fn ensure_stream_output_finished(
+    summary: &runtime::TurnSummary,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let final_text = final_assistant_text(summary);
+    if !final_text.is_empty() && !final_text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
@@ -8887,6 +9639,7 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "  claw dump-manifests [--manifests-dir PATH]")?;
     writeln!(out, "  claw bootstrap-plan")?;
+    writeln!(out, "  claw providers [list|<id>]")?;
     writeln!(out, "  claw agents")?;
     writeln!(out, "  claw mcp")?;
     writeln!(out, "  claw skills")?;
@@ -9006,31 +9759,31 @@ fn print_help(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error::
 mod tests {
     use super::{
         build_runtime_plugin_state_with_loader, build_runtime_with_plugin_state,
-        collect_session_prompt_history, create_managed_session_handle, describe_tool_progress,
-        filter_tool_specs, format_bughunter_report, format_commit_preflight_report,
-        format_commit_skipped_report, format_compact_report, format_connected_line,
-        format_cost_report, format_history_timestamp, format_internal_prompt_progress_line,
-        format_issue_report, format_model_report, format_model_switch_report,
-        format_permissions_report, format_permissions_switch_report, format_pr_report,
-        format_resume_report, format_status_report, format_tool_call_start, format_tool_result,
-        format_ultraplan_report, format_unknown_slash_command,
+        classify_error_kind, collect_session_prompt_history, create_managed_session_handle,
+        describe_tool_progress, ensure_stream_output_finished, filter_tool_specs,
+        format_bughunter_report, format_commit_preflight_report, format_commit_skipped_report,
+        format_compact_report, format_connected_line, format_cost_report, format_history_timestamp,
+        format_internal_prompt_progress_line, format_issue_report, format_model_report,
+        format_model_switch_report, format_permissions_report, format_permissions_switch_report,
+        format_pr_report, format_resume_report, format_status_report, format_tool_call_start,
+        format_tool_result, format_ultraplan_report, format_unknown_slash_command,
         format_unknown_slash_command_message, format_user_visible_api_error,
-        classify_error_kind,
         merge_prompt_with_stdin, normalize_permission_mode, parse_args, parse_export_args,
         parse_git_status_branch, parse_git_status_metadata_for, parse_git_workspace_summary,
         parse_history_count, permission_policy, print_help_to, push_output_block,
-        render_config_report, render_diff_report, render_diff_report_for, render_memory_report,
-        split_error_hint,
-        render_help_topic, render_prompt_history_report, render_repl_help, render_resume_usage,
+        render_config_report, render_diff_report, render_diff_report_for, render_help_topic,
+        render_memory_report, render_prompt_history_report, render_provider_activation_json,
+        render_provider_activation_report, render_provider_test_json, render_provider_test_report,
+        render_providers_json, render_providers_report, render_repl_help, render_resume_usage,
         render_session_markdown, resolve_model_alias, resolve_model_alias_with_config,
         resolve_repl_model, resolve_session_reference, response_to_events,
         resume_supported_slash_commands, run_resume_command, short_tool_id,
-        slash_command_completion_candidates_with_sessions, status_context,
+        slash_command_completion_candidates_with_sessions, split_error_hint, status_context,
         summarize_tool_payload_for_markdown, try_resolve_bare_skill_prompt, validate_no_args,
         write_mcp_server_fixture, CliAction, CliOutputFormat, CliToolExecutor, GitWorkspaceSummary,
         InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, LocalHelpTopic,
-        PromptHistoryEntry, SlashCommand, StatusUsage, DEFAULT_MODEL, LATEST_SESSION_REFERENCE,
-        STUB_COMMANDS,
+        PromptHistoryEntry, ProviderActivationModelSource, SlashCommand, StatusUsage,
+        DEFAULT_MODEL, LATEST_SESSION_REFERENCE, STUB_COMMANDS,
     };
     use api::{ApiError, MessageResponse, OutputContentBlock, Usage};
     use plugins::{
@@ -9073,6 +9826,39 @@ mod tests {
             None,
         )])
         .expect("plugin tool registry should build")
+    }
+
+    fn turn_summary_with_final_text(text: &str) -> runtime::TurnSummary {
+        runtime::TurnSummary {
+            assistant_messages: vec![ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: text.to_string(),
+            }])],
+            tool_results: Vec::new(),
+            prompt_cache_events: Vec::new(),
+            iterations: 1,
+            usage: runtime::TokenUsage::default(),
+            auto_compaction: None,
+        }
+    }
+
+    #[test]
+    fn ensure_stream_output_finished_adds_newline_after_unterminated_text() {
+        let summary = turn_summary_with_final_text("visible-ok");
+        let mut out = Vec::new();
+
+        ensure_stream_output_finished(&summary, &mut out).expect("newline check succeeds");
+
+        assert_eq!(String::from_utf8(out).expect("utf8"), "\n");
+    }
+
+    #[test]
+    fn ensure_stream_output_finished_leaves_terminated_text_alone() {
+        let summary = turn_summary_with_final_text("visible-ok\n");
+        let mut out = Vec::new();
+
+        ensure_stream_output_finished(&summary, &mut out).expect("newline check succeeds");
+
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -9241,6 +10027,24 @@ mod tests {
         std::env::temp_dir().join(format!("rusty-claude-cli-{nanos}-{unique}"))
     }
 
+    fn comparable_path(path: &Path) -> String {
+        let value = path.to_string_lossy().replace('\\', "/");
+        value.strip_prefix("//?/").unwrap_or(&value).to_string()
+    }
+
+    fn remove_dir_all_retry(path: &Path) {
+        for attempt in 0..5 {
+            match fs::remove_dir_all(path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 4 => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("workspace should clean up: {error}"),
+            }
+        }
+    }
+
     fn git(args: &[&str], cwd: &Path) {
         let status = Command::new("git")
             .args(args)
@@ -9297,16 +10101,29 @@ mod tests {
         }
         if include_lifecycle {
             fs::create_dir_all(root.join("lifecycle")).expect("lifecycle dir");
-            fs::write(
-                root.join("lifecycle").join("init.sh"),
-                "#!/bin/sh\nprintf 'init\\n' >> lifecycle.log\n",
-            )
-            .expect("write init lifecycle");
-            fs::write(
-                root.join("lifecycle").join("shutdown.sh"),
-                "#!/bin/sh\nprintf 'shutdown\\n' >> lifecycle.log\n",
-            )
-            .expect("write shutdown lifecycle");
+            if cfg!(windows) {
+                fs::write(
+                    root.join("lifecycle").join("init.cmd"),
+                    "@echo off\r\n>> lifecycle.log echo init\r\n",
+                )
+                .expect("write init lifecycle");
+                fs::write(
+                    root.join("lifecycle").join("shutdown.cmd"),
+                    "@echo off\r\n>> lifecycle.log echo shutdown\r\n",
+                )
+                .expect("write shutdown lifecycle");
+            } else {
+                fs::write(
+                    root.join("lifecycle").join("init.sh"),
+                    "#!/bin/sh\nprintf 'init\\n' >> lifecycle.log\n",
+                )
+                .expect("write init lifecycle");
+                fs::write(
+                    root.join("lifecycle").join("shutdown.sh"),
+                    "#!/bin/sh\nprintf 'shutdown\\n' >> lifecycle.log\n",
+                )
+                .expect("write shutdown lifecycle");
+            }
         }
 
         let hooks = if include_hooks {
@@ -9315,7 +10132,11 @@ mod tests {
             ""
         };
         let lifecycle = if include_lifecycle {
-            ",\n  \"lifecycle\": {\n    \"Init\": [\"./lifecycle/init.sh\"],\n    \"Shutdown\": [\"./lifecycle/shutdown.sh\"]\n  }"
+            if cfg!(windows) {
+                ",\n  \"lifecycle\": {\n    \"Init\": [\"./lifecycle/init.cmd\"],\n    \"Shutdown\": [\"./lifecycle/shutdown.cmd\"]\n  }"
+            } else {
+                ",\n  \"lifecycle\": {\n    \"Init\": [\"./lifecycle/init.sh\"],\n    \"Shutdown\": [\"./lifecycle/shutdown.sh\"]\n  }"
+            }
         } else {
             ""
         };
@@ -9827,6 +10648,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn removed_login_and_logout_subcommands_error_helpfully() {
         let login = parse_args(&["login".to_string()]).expect_err("login should be removed");
         assert!(login.contains("ANTHROPIC_API_KEY"));
@@ -9986,6 +10808,77 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&["providers".to_string()]).expect("providers should parse"),
+            CliAction::Providers {
+                provider_id: None,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&["providers".to_string(), "list".to_string()])
+                .expect("providers list should parse"),
+            CliAction::Providers {
+                provider_id: None,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&["providers".to_string(), "deepseek".to_string()])
+                .expect("providers <id> should parse"),
+            CliAction::Providers {
+                provider_id: Some("deepseek".to_string()),
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&[
+                "provider".to_string(),
+                "show".to_string(),
+                "openai".to_string(),
+                "--output-format".to_string(),
+                "json".to_string(),
+            ])
+            .expect("provider show <id> --output-format json should parse"),
+            CliAction::Providers {
+                provider_id: Some("openai".to_string()),
+                output_format: CliOutputFormat::Json,
+            }
+        );
+        assert_eq!(
+            parse_args(&[
+                "provider".to_string(),
+                "test".to_string(),
+                "deepseek".to_string(),
+                "--model".to_string(),
+                "deepseek/deepseek-chat".to_string(),
+            ])
+            .expect("provider test should parse"),
+            CliAction::ProviderTest {
+                provider_id: "deepseek".to_string(),
+                model: "deepseek/deepseek-chat".to_string(),
+                model_source: ProviderActivationModelSource::Flag,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&[
+                "provider".to_string(),
+                "activate".to_string(),
+                "openai".to_string(),
+                "--model".to_string(),
+                "openai/gpt-5.5".to_string(),
+                "--dry-run".to_string(),
+            ])
+            .expect("provider activate dry-run should parse"),
+            CliAction::ProviderActivation {
+                provider_id: "openai".to_string(),
+                model: "openai/gpt-5.5".to_string(),
+                model_source: ProviderActivationModelSource::Flag,
+                dry_run: true,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+        assert_eq!(
             parse_args(&["diff".to_string()]).expect("diff should parse"),
             CliAction::Diff {
                 output_format: CliOutputFormat::Text,
@@ -10006,8 +10899,8 @@ mod tests {
         // with a specific error instead of falling through to the prompt
         // path (where they surface a misleading "missing Anthropic
         // credentials" error or burn API tokens on an empty prompt).
-        let empty_err = parse_args(&["".to_string()])
-            .expect_err("empty positional arg should be rejected");
+        let empty_err =
+            parse_args(&[String::new()]).expect_err("empty positional arg should be rejected");
         assert!(
             empty_err.starts_with("empty prompt:"),
             "empty-arg error should be specific, got: {empty_err}"
@@ -10018,7 +10911,7 @@ mod tests {
             whitespace_err.starts_with("empty prompt:"),
             "whitespace-only error should be specific, got: {whitespace_err}"
         );
-        let multi_empty_err = parse_args(&["".to_string(), "".to_string()])
+        let multi_empty_err = parse_args(&[String::new(), String::new()])
             .expect_err("multiple empty positional args should be rejected");
         assert!(
             multi_empty_err.starts_with("empty prompt:"),
@@ -10173,6 +11066,8 @@ mod tests {
             ("system-prompt", LocalHelpTopic::SystemPrompt),
             ("dump-manifests", LocalHelpTopic::DumpManifests),
             ("bootstrap-plan", LocalHelpTopic::BootstrapPlan),
+            ("providers", LocalHelpTopic::Providers),
+            ("provider", LocalHelpTopic::Providers),
         ];
         for (subcommand, expected_topic) in cases {
             for flag in ["--help", "-h"] {
@@ -10224,7 +11119,8 @@ mod tests {
         .expect("write malformed .claw.json");
 
         let context = with_current_dir(&cwd, || {
-            super::status_context(None).expect("status_context should not hard-fail on config parse errors (#143)")
+            super::status_context(None)
+                .expect("status_context should not hard-fail on config parse errors (#143)")
         });
 
         // Phase 1 contract: config_load_error is populated with the parse error.
@@ -10243,7 +11139,11 @@ mod tests {
 
         // Phase 1 contract: workspace/git/sandbox fields are still populated
         // (independent of config parse). Sandbox falls back to defaults.
-        assert_eq!(context.cwd, cwd.canonicalize().unwrap_or(cwd.clone()));
+        let expected_cwd = cwd.canonicalize().unwrap_or(cwd.clone());
+        assert_eq!(
+            comparable_path(&context.cwd),
+            comparable_path(&expected_cwd)
+        );
         assert_eq!(
             context.loaded_config_files, 0,
             "loaded_config_files should be 0 when config parse fails"
@@ -10261,7 +11161,8 @@ mod tests {
             cumulative: runtime::TokenUsage::default(),
             estimated_tokens: 0,
         };
-        let json = super::status_json_value(Some("test-model"), usage, "workspace-write", &context, None);
+        let json =
+            super::status_json_value(Some("test-model"), usage, "workspace-write", &context, None);
         assert_eq!(
             json.get("status").and_then(|v| v.as_str()),
             Some("degraded"),
@@ -10278,8 +11179,14 @@ mod tests {
             json.get("model").and_then(|v| v.as_str()),
             Some("test-model")
         );
-        assert!(json.get("workspace").is_some(), "workspace field still reported");
-        assert!(json.get("sandbox").is_some(), "sandbox field still reported");
+        assert!(
+            json.get("workspace").is_some(),
+            "workspace field still reported"
+        );
+        assert!(
+            json.get("sandbox").is_some(),
+            "sandbox field still reported"
+        );
 
         // Clean path: no config error → status: "ok", config_load_error: null.
         let clean_cwd = root.join("project-with-clean-config");
@@ -10288,8 +11195,13 @@ mod tests {
             super::status_context(None).expect("clean status_context should succeed")
         });
         assert!(clean_context.config_load_error.is_none());
-        let clean_json =
-            super::status_json_value(Some("test-model"), usage, "workspace-write", &clean_context, None);
+        let clean_json = super::status_json_value(
+            Some("test-model"),
+            usage,
+            "workspace-write",
+            &clean_context,
+            None,
+        );
         assert_eq!(
             clean_json.get("status").and_then(|v| v.as_str()),
             Some("ok"),
@@ -10388,11 +11300,18 @@ mod tests {
         // Other unrecognized args should NOT trigger the --json hint.
         let err_other = parse_args(&["doctor".to_string(), "garbage".to_string()])
             .expect_err("`doctor garbage` should fail without --json hint");
-        assert!(!err_other.contains("--output-format json"),
-            "unrelated args should not trigger --json hint: {err_other}");
+        assert!(
+            !err_other.contains("--output-format json"),
+            "unrelated args should not trigger --json hint: {err_other}"
+        );
         // #154: model syntax error should hint at provider prefix when applicable
-        let err_gpt = parse_args(&["prompt".to_string(), "test".to_string(), "--model".to_string(), "gpt-4".to_string()])
-            .expect_err("`--model gpt-4` should fail with OpenAI hint");
+        let err_gpt = parse_args(&[
+            "prompt".to_string(),
+            "test".to_string(),
+            "--model".to_string(),
+            "gpt-4".to_string(),
+        ])
+        .expect_err("`--model gpt-4` should fail with OpenAI hint");
         assert!(
             err_gpt.contains("Did you mean `openai/gpt-4`?"),
             "GPT model error should hint openai/ prefix: {err_gpt}"
@@ -10401,8 +11320,13 @@ mod tests {
             err_gpt.contains("OPENAI_API_KEY"),
             "GPT model error should mention env var: {err_gpt}"
         );
-        let err_qwen = parse_args(&["prompt".to_string(), "test".to_string(), "--model".to_string(), "qwen-plus".to_string()])
-            .expect_err("`--model qwen-plus` should fail with DashScope hint");
+        let err_qwen = parse_args(&[
+            "prompt".to_string(),
+            "test".to_string(),
+            "--model".to_string(),
+            "qwen-plus".to_string(),
+        ])
+        .expect_err("`--model qwen-plus` should fail with DashScope hint");
         assert!(
             err_qwen.contains("Did you mean `qwen/qwen-plus`?"),
             "Qwen model error should hint qwen/ prefix: {err_qwen}"
@@ -10412,8 +11336,13 @@ mod tests {
             "Qwen model error should mention env var: {err_qwen}"
         );
         // Unrelated invalid model should NOT get a hint
-        let err_garbage = parse_args(&["prompt".to_string(), "test".to_string(), "--model".to_string(), "asdfgh".to_string()])
-            .expect_err("`--model asdfgh` should fail");
+        let err_garbage = parse_args(&[
+            "prompt".to_string(),
+            "test".to_string(),
+            "--model".to_string(),
+            "asdfgh".to_string(),
+        ])
+        .expect_err("`--model asdfgh` should fail");
         assert!(
             !err_garbage.contains("Did you mean"),
             "Unrelated model errors should not get a hint: {err_garbage}"
@@ -10423,15 +11352,42 @@ mod tests {
     #[test]
     fn classify_error_kind_returns_correct_discriminants() {
         // #77: error kind classification for JSON error payloads
-        assert_eq!(classify_error_kind("missing Anthropic credentials; export ..."), "missing_credentials");
-        assert_eq!(classify_error_kind("no worker state file found at /tmp/..."), "missing_worker_state");
-        assert_eq!(classify_error_kind("session not found: abc123"), "session_not_found");
-        assert_eq!(classify_error_kind("failed to restore session: no managed sessions found"), "session_load_failed");
-        assert_eq!(classify_error_kind("unrecognized argument `--foo` for subcommand `doctor`"), "cli_parse");
-        assert_eq!(classify_error_kind("invalid model syntax: 'gpt-4'. Expected ..."), "invalid_model_syntax");
-        assert_eq!(classify_error_kind("unsupported resumed command: /blargh"), "unsupported_resumed_command");
-        assert_eq!(classify_error_kind("api failed after 3 attempts: ..."), "api_http_error");
-        assert_eq!(classify_error_kind("something completely unknown"), "unknown");
+        assert_eq!(
+            classify_error_kind("missing Anthropic credentials; export ..."),
+            "missing_credentials"
+        );
+        assert_eq!(
+            classify_error_kind("no worker state file found at /tmp/..."),
+            "missing_worker_state"
+        );
+        assert_eq!(
+            classify_error_kind("session not found: abc123"),
+            "session_not_found"
+        );
+        assert_eq!(
+            classify_error_kind("failed to restore session: no managed sessions found"),
+            "session_load_failed"
+        );
+        assert_eq!(
+            classify_error_kind("unrecognized argument `--foo` for subcommand `doctor`"),
+            "cli_parse"
+        );
+        assert_eq!(
+            classify_error_kind("invalid model syntax: 'gpt-4'. Expected ..."),
+            "invalid_model_syntax"
+        );
+        assert_eq!(
+            classify_error_kind("unsupported resumed command: /blargh"),
+            "unsupported_resumed_command"
+        );
+        assert_eq!(
+            classify_error_kind("api failed after 3 attempts: ..."),
+            "api_http_error"
+        );
+        assert_eq!(
+            classify_error_kind("something completely unknown"),
+            "unknown"
+        );
     }
 
     #[test]
@@ -10902,7 +11858,6 @@ mod tests {
         assert!(report.contains("Use /help"));
     }
 
-
     #[test]
     fn typoed_doctor_subcommand_returns_did_you_mean_error() {
         let error = parse_args(&["doctorr".to_string()]).expect_err("doctorr should error");
@@ -10984,7 +11939,6 @@ mod tests {
             }
         );
     }
-
 
     #[test]
     fn punctuation_bearing_single_token_still_dispatches_to_prompt() {
@@ -11195,7 +12149,7 @@ mod tests {
             .expect("known bare skill should dispatch");
         assert_eq!(prompt, "$caveman sharpen club");
 
-        fs::remove_dir_all(workspace).expect("workspace should clean up");
+        remove_dir_all_retry(&workspace);
     }
 
     #[test]
@@ -11210,7 +12164,7 @@ mod tests {
         );
         assert_eq!(try_resolve_bare_skill_prompt(&workspace, "/status"), None);
 
-        fs::remove_dir_all(workspace).expect("workspace should clean up");
+        remove_dir_all_retry(&workspace);
     }
 
     #[test]
@@ -11617,6 +12571,415 @@ mod tests {
     }
 
     #[test]
+    fn providers_report_lists_provider_routing_without_secret_values() {
+        let _guard = env_lock();
+        std::env::set_var("OPENAI_API_KEY", "dummy-secret-value-that-must-not-render");
+
+        let report = render_providers_report(None).expect("providers report should render");
+
+        assert!(report.contains("Providers"));
+        assert!(report.contains("openai"));
+        assert!(report.contains("OPENAI_API_KEY"));
+        assert!(report.contains("OPENAI_BASE_URL"));
+        assert!(report.contains("openai_chat"));
+        assert!(report.contains("gpt-"));
+        assert!(!report.contains("dummy-secret-value-that-must-not-render"));
+
+        std::env::remove_var("OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn provider_detail_report_shows_default_base_url_and_prefixes() {
+        let report = render_providers_report(Some("deepseek"))
+            .expect("provider detail report should render");
+
+        assert!(report.contains("Provider"));
+        assert!(report.contains("DeepSeek"));
+        assert!(report.contains("DEEPSEEK_API_KEY"));
+        assert!(report.contains("https://api.deepseek.com"));
+        assert!(report.contains("deepseek/"));
+        assert!(report.contains("deepseek-"));
+    }
+
+    #[test]
+    fn providers_json_exposes_deterministic_provider_metadata() {
+        let value = render_providers_json(Some("custom-openai-responses"))
+            .expect("provider json should render");
+        let provider = value
+            .get("provider")
+            .and_then(serde_json::Value::as_object)
+            .expect("provider object");
+
+        assert_eq!(
+            value.get("kind").and_then(|kind| kind.as_str()),
+            Some("provider")
+        );
+        assert_eq!(
+            provider.get("id").and_then(|id| id.as_str()),
+            Some("custom-openai-responses")
+        );
+        assert_eq!(
+            provider
+                .get("api_format")
+                .and_then(|format| format.as_str()),
+            Some("openai_responses")
+        );
+        assert_eq!(
+            provider
+                .get("endpoint_path")
+                .and_then(|endpoint| endpoint.as_str()),
+            Some("/v1/responses")
+        );
+        assert_eq!(
+            provider.get("auth_env").and_then(|env| env.as_str()),
+            Some("OPENAI_API_KEY")
+        );
+        assert!(provider
+            .get("model_prefixes")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|prefixes| prefixes.iter().any(|prefix| prefix == "responses/")));
+    }
+
+    #[test]
+    fn provider_test_report_checks_static_readiness_without_secret_values() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir should exist");
+        fs::create_dir_all(&config_home).expect("config home should exist");
+        fs::write(
+            cwd.join(".claw").join("settings.local.json"),
+            r#"{"model":"deepseek/deepseek-chat"}"#,
+        )
+        .expect("local settings should write");
+
+        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_deepseek_key = std::env::var("DEEPSEEK_API_KEY").ok();
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var(
+            "DEEPSEEK_API_KEY",
+            "dummy-secret-value-that-must-not-render",
+        );
+
+        let report = with_current_dir(&cwd, || {
+            render_provider_test_report(
+                "deepseek",
+                "deepseek/deepseek-chat",
+                ProviderActivationModelSource::Flag,
+            )
+        })
+        .expect("provider test report should render");
+
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        match original_deepseek_key {
+            Some(value) => std::env::set_var("DEEPSEEK_API_KEY", value),
+            None => std::env::remove_var("DEEPSEEK_API_KEY"),
+        }
+        fs::remove_dir_all(root).expect("temp config root should clean up");
+
+        assert!(report.contains("Provider Test"));
+        assert!(report.contains("Result           ready"));
+        assert!(report.contains("Network          not attempted"));
+        assert!(report.contains("Config matches   yes"));
+        assert!(report.contains("DEEPSEEK_API_KEY (present)"));
+        assert!(!report.contains("dummy-secret-value-that-must-not-render"));
+    }
+
+    #[test]
+    fn provider_test_json_reports_missing_credential_without_failure() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&cwd).expect("project dir should exist");
+        fs::create_dir_all(&config_home).expect("config home should exist");
+
+        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_moonshot_key = std::env::var("MOONSHOT_API_KEY").ok();
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::remove_var("MOONSHOT_API_KEY");
+
+        let value = with_current_dir(&cwd, || {
+            render_provider_test_json(
+                "moonshot",
+                "moonshot/kimi-k2",
+                ProviderActivationModelSource::Flag,
+            )
+        })
+        .expect("provider test json should render");
+
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        match original_moonshot_key {
+            Some(value) => std::env::set_var("MOONSHOT_API_KEY", value),
+            None => std::env::remove_var("MOONSHOT_API_KEY"),
+        }
+        fs::remove_dir_all(root).expect("temp config root should clean up");
+
+        assert_eq!(
+            value.get("kind").and_then(serde_json::Value::as_str),
+            Some("provider_test")
+        );
+        assert_eq!(
+            value.get("ready").and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            value.get("network").and_then(serde_json::Value::as_str),
+            Some("not_attempted")
+        );
+        assert_eq!(
+            value
+                .pointer("/credential/present")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            value
+                .pointer("/credential/value")
+                .and_then(serde_json::Value::as_str),
+            Some("not_printed")
+        );
+        assert_eq!(
+            value
+                .pointer("/base_url/source")
+                .and_then(serde_json::Value::as_str),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn provider_activation_without_dry_run_parses_write_mode() {
+        assert_eq!(
+            parse_args(&[
+                "provider".to_string(),
+                "activate".to_string(),
+                "openai".to_string(),
+                "--model".to_string(),
+                "openai/gpt-5.5".to_string(),
+            ])
+            .expect("provider activation write mode should parse"),
+            CliAction::ProviderActivation {
+                provider_id: "openai".to_string(),
+                model: "openai/gpt-5.5".to_string(),
+                model_source: ProviderActivationModelSource::Flag,
+                dry_run: false,
+                output_format: CliOutputFormat::Text,
+            }
+        );
+
+        let err = parse_args(&[
+            "provider".to_string(),
+            "activate".to_string(),
+            "openai".to_string(),
+        ])
+        .expect_err("provider activation without model should fail");
+
+        assert!(err.contains("requires --model"));
+    }
+
+    #[test]
+    fn provider_activation_rejects_cross_provider_model() {
+        let err = parse_args(&[
+            "provider".to_string(),
+            "activate".to_string(),
+            "openai".to_string(),
+            "--model".to_string(),
+            "deepseek/deepseek-chat".to_string(),
+            "--dry-run".to_string(),
+        ])
+        .expect_err("cross-provider model should be rejected");
+
+        assert!(err.contains("routes to provider `deepseek`, not `openai`"));
+    }
+
+    #[test]
+    fn provider_activation_dry_run_report_checks_env_presence_without_secret_values() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&cwd).expect("project dir should exist");
+        fs::create_dir_all(&config_home).expect("config home should exist");
+
+        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_openai_key = std::env::var("OPENAI_API_KEY").ok();
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("OPENAI_API_KEY", "dummy-secret-value-that-must-not-render");
+
+        let report = with_current_dir(&cwd, || {
+            render_provider_activation_report(
+                "openai",
+                "openai/gpt-5.5",
+                ProviderActivationModelSource::Flag,
+                true,
+            )
+        })
+        .expect("activation dry-run report should render");
+
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        match original_openai_key {
+            Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+        fs::remove_dir_all(root).expect("temp config root should clean up");
+
+        assert!(report.contains("Provider Activation"));
+        assert!(report.contains("dry-run (no files changed)"));
+        assert!(report.contains("OpenAI-compatible (openai)"));
+        assert!(report.contains("model = \"openai/gpt-5.5\""));
+        assert!(report.contains("OPENAI_API_KEY (present)"));
+        assert!(report.contains("settings.local.json"));
+        assert!(!report.contains("dummy-secret-value-that-must-not-render"));
+    }
+
+    #[test]
+    fn provider_activation_json_reports_plan_without_secret_values() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir should exist");
+        fs::create_dir_all(&config_home).expect("config home should exist");
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            r#"{"model":"claude-sonnet-4-6"}"#,
+        )
+        .expect("project settings should write");
+
+        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_deepseek_key = std::env::var("DEEPSEEK_API_KEY").ok();
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("DEEPSEEK_API_KEY", "dummy-deepseek-secret");
+
+        let value = with_current_dir(&cwd, || {
+            render_provider_activation_json(
+                "deepseek",
+                "deepseek/deepseek-chat",
+                ProviderActivationModelSource::Flag,
+                true,
+            )
+        })
+        .expect("activation dry-run json should render");
+
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        match original_deepseek_key {
+            Some(value) => std::env::set_var("DEEPSEEK_API_KEY", value),
+            None => std::env::remove_var("DEEPSEEK_API_KEY"),
+        }
+        fs::remove_dir_all(root).expect("temp config root should clean up");
+
+        assert_eq!(
+            value.get("kind").and_then(serde_json::Value::as_str),
+            Some("provider_activation")
+        );
+        assert_eq!(
+            value.get("mode").and_then(serde_json::Value::as_str),
+            Some("dry_run")
+        );
+        assert_eq!(
+            value
+                .pointer("/provider/id")
+                .and_then(serde_json::Value::as_str),
+            Some("deepseek")
+        );
+        assert_eq!(
+            value
+                .pointer("/credential/present")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            value
+                .pointer("/credential/value")
+                .and_then(serde_json::Value::as_str),
+            Some("not_printed")
+        );
+        assert_eq!(
+            value
+                .pointer("/config/current_model")
+                .and_then(serde_json::Value::as_str),
+            Some("claude-sonnet-4-6")
+        );
+        assert!(!serde_json::to_string(&value)
+            .expect("json should serialize")
+            .contains("dummy-deepseek-secret"));
+    }
+
+    #[test]
+    fn provider_activation_write_updates_local_settings_model_only() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let config_home = root.join("config-home");
+        let local_settings = cwd.join(".claw").join("settings.local.json");
+        fs::create_dir_all(local_settings.parent().expect("local settings parent"))
+            .expect("project config dir should exist");
+        fs::create_dir_all(&config_home).expect("config home should exist");
+        fs::write(
+            &local_settings,
+            r#"{"model":"claude-sonnet-4-6","permissions":{"defaultMode":"plan"}}"#,
+        )
+        .expect("local settings should write");
+
+        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_deepseek_key = std::env::var("DEEPSEEK_API_KEY").ok();
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("DEEPSEEK_API_KEY", "dummy-deepseek-secret");
+
+        let report = with_current_dir(&cwd, || {
+            render_provider_activation_report(
+                "deepseek",
+                "deepseek/deepseek-chat",
+                ProviderActivationModelSource::Flag,
+                false,
+            )
+        })
+        .expect("activation write report should render");
+
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        match original_deepseek_key {
+            Some(value) => std::env::set_var("DEEPSEEK_API_KEY", value),
+            None => std::env::remove_var("DEEPSEEK_API_KEY"),
+        }
+
+        let updated: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&local_settings).expect("local settings should read"),
+        )
+        .expect("updated settings should parse");
+        fs::remove_dir_all(root).expect("temp config root should clean up");
+
+        assert!(report.contains("Mode             write"));
+        assert!(report.contains("Applied writes   model = \"deepseek/deepseek-chat\""));
+        assert_eq!(
+            updated.get("model").and_then(serde_json::Value::as_str),
+            Some("deepseek/deepseek-chat")
+        );
+        assert_eq!(
+            updated
+                .pointer("/permissions/defaultMode")
+                .and_then(serde_json::Value::as_str),
+            Some("plan")
+        );
+        assert!(!report.contains("dummy-deepseek-secret"));
+    }
+
+    #[test]
     fn parses_git_status_metadata() {
         let _guard = env_lock();
         let temp_root = temp_dir();
@@ -11885,7 +13248,7 @@ UU conflicted.rs",
         );
 
         std::env::set_current_dir(previous).expect("restore cwd");
-        std::fs::remove_dir_all(workspace).expect("workspace should clean up");
+        remove_dir_all_retry(&workspace);
     }
 
     #[test]
@@ -11918,7 +13281,7 @@ UU conflicted.rs",
         );
 
         std::env::set_current_dir(previous).expect("restore cwd");
-        std::fs::remove_dir_all(workspace).expect("workspace should clean up");
+        remove_dir_all_retry(&workspace);
     }
 
     #[test]
@@ -12597,23 +13960,21 @@ UU conflicted.rs",
         fs::create_dir_all(&workspace).expect("workspace");
         let script_path = workspace.join("fixture-mcp.py");
         write_mcp_server_fixture(&script_path);
+        let settings = serde_json::json!({
+            "mcpServers": {
+                "alpha": {
+                    "command": "python3",
+                    "args": [script_path],
+                },
+                "broken": {
+                    "command": "python3",
+                    "args": ["-c", "import sys; sys.exit(0)"],
+                },
+            },
+        });
         fs::write(
             config_home.join("settings.json"),
-            format!(
-                r#"{{
-                  "mcpServers": {{
-                    "alpha": {{
-                      "command": "python3",
-                      "args": ["{}"]
-                    }},
-                    "broken": {{
-                      "command": "python3",
-                      "args": ["-c", "import sys; sys.exit(0)"]
-                    }}
-                  }}
-                }}"#,
-                script_path.to_string_lossy()
-            ),
+            serde_json::to_string_pretty(&settings).expect("settings should serialize"),
         )
         .expect("write mcp settings");
 
@@ -12799,7 +14160,9 @@ UU conflicted.rs",
         .expect("runtime should build");
 
         assert_eq!(
-            fs::read_to_string(&log_path).expect("init log should exist"),
+            fs::read_to_string(&log_path)
+                .expect("init log should exist")
+                .replace("\r\n", "\n"),
             "init\n"
         );
 
@@ -12808,7 +14171,9 @@ UU conflicted.rs",
             .expect("plugin shutdown should succeed");
 
         assert_eq!(
-            fs::read_to_string(&log_path).expect("shutdown log should exist"),
+            fs::read_to_string(&log_path)
+                .expect("shutdown log should exist")
+                .replace("\r\n", "\n"),
             "init\nshutdown\n"
         );
 

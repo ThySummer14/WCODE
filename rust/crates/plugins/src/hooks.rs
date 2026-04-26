@@ -1,5 +1,4 @@
 use std::ffi::OsStr;
-use std::path::Path;
 use std::process::Command;
 
 use serde_json::json;
@@ -392,6 +391,30 @@ mod tests {
         let _ = path;
     }
 
+    fn script_ext() -> &'static str {
+        if cfg!(windows) {
+            "cmd"
+        } else {
+            "sh"
+        }
+    }
+
+    fn hook_script(message: &str) -> String {
+        if cfg!(windows) {
+            format!("@echo off\r\n<nul set /p dummy={message}\r\nexit /b 0\r\n")
+        } else {
+            format!("#!/bin/sh\nprintf '%s\\n' '{message}'\n")
+        }
+    }
+
+    fn inline_hook_command(message: &str, exit_code: i32) -> String {
+        if cfg!(windows) {
+            format!("<nul set /p dummy={message} & exit /b {exit_code}")
+        } else {
+            format!("printf '{message}'; exit {exit_code}")
+        }
+    }
+
     fn write_hook_plugin(
         root: &Path,
         name: &str,
@@ -401,34 +424,23 @@ mod tests {
     ) {
         fs::create_dir_all(root.join(".claude-plugin")).expect("manifest dir");
         fs::create_dir_all(root.join("hooks")).expect("hooks dir");
+        let ext = script_ext();
 
-        let pre_path = root.join("hooks").join("pre.sh");
-        fs::write(
-            &pre_path,
-            format!("#!/bin/sh\nprintf '%s\\n' '{pre_message}'\n"),
-        )
-        .expect("write pre hook");
+        let pre_path = root.join("hooks").join(format!("pre.{ext}"));
+        fs::write(&pre_path, hook_script(pre_message)).expect("write pre hook");
         make_executable(&pre_path);
 
-        let post_path = root.join("hooks").join("post.sh");
-        fs::write(
-            &post_path,
-            format!("#!/bin/sh\nprintf '%s\\n' '{post_message}'\n"),
-        )
-        .expect("write post hook");
+        let post_path = root.join("hooks").join(format!("post.{ext}"));
+        fs::write(&post_path, hook_script(post_message)).expect("write post hook");
         make_executable(&post_path);
 
-        let failure_path = root.join("hooks").join("failure.sh");
-        fs::write(
-            &failure_path,
-            format!("#!/bin/sh\nprintf '%s\\n' '{failure_message}'\n"),
-        )
-        .expect("write failure hook");
+        let failure_path = root.join("hooks").join(format!("failure.{ext}"));
+        fs::write(&failure_path, hook_script(failure_message)).expect("write failure hook");
         make_executable(&failure_path);
         fs::write(
             root.join(".claude-plugin").join("plugin.json"),
             format!(
-                "{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\",\n  \"description\": \"hook plugin\",\n  \"hooks\": {{\n    \"PreToolUse\": [\"./hooks/pre.sh\"],\n    \"PostToolUse\": [\"./hooks/post.sh\"],\n    \"PostToolUseFailure\": [\"./hooks/failure.sh\"]\n  }}\n}}"
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\",\n  \"description\": \"hook plugin\",\n  \"hooks\": {{\n    \"PreToolUse\": [\"./hooks/pre.{ext}\"],\n    \"PostToolUse\": [\"./hooks/post.{ext}\"],\n    \"PostToolUseFailure\": [\"./hooks/failure.{ext}\"]\n  }}\n}}"
             ),
         )
         .expect("write plugin manifest");
@@ -499,7 +511,7 @@ mod tests {
     fn pre_tool_use_denies_when_plugin_hook_exits_two() {
         // given
         let runner = HookRunner::new(crate::PluginHooks {
-            pre_tool_use: vec!["printf 'blocked by plugin'; exit 2".to_string()],
+            pre_tool_use: vec![inline_hook_command("blocked by plugin", 2)],
             post_tool_use: Vec::new(),
             post_tool_use_failure: Vec::new(),
         });
@@ -517,8 +529,8 @@ mod tests {
         // given
         let runner = HookRunner::new(crate::PluginHooks {
             pre_tool_use: vec![
-                "printf 'broken plugin hook'; exit 1".to_string(),
-                "printf 'later plugin hook'".to_string(),
+                inline_hook_command("broken plugin hook", 1),
+                inline_hook_command("later plugin hook", 0),
             ],
             post_tool_use: Vec::new(),
             post_tool_use_failure: Vec::new(),

@@ -1410,6 +1410,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::io::ErrorKind;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1443,18 +1444,56 @@ mod tests {
         std::env::temp_dir().join(format!("runtime-mcp-stdio-{nanos}-{unique_id}"))
     }
 
+    fn chmod_executable(_script_path: &Path) {
+        #[cfg(unix)]
+        {
+            let mut permissions = fs::metadata(_script_path).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(_script_path, permissions).expect("chmod");
+        }
+    }
+
+    fn python_command() -> String {
+        if cfg!(windows) {
+            "python".to_string()
+        } else {
+            "python3".to_string()
+        }
+    }
+
+    fn shell_script_command(script_path: &Path) -> (String, Vec<String>) {
+        if cfg!(windows) {
+            (
+                "cmd".to_string(),
+                vec!["/C".to_string(), script_path.to_string_lossy().into_owned()],
+            )
+        } else {
+            (
+                "/bin/sh".to_string(),
+                vec![script_path.to_string_lossy().into_owned()],
+            )
+        }
+    }
+
+    fn assert_output_line(actual: &str, expected: &str) {
+        assert_eq!(actual.trim_end_matches(&['\r', '\n'][..]), expected);
+    }
+
     fn write_echo_script() -> PathBuf {
         let root = temp_dir();
         fs::create_dir_all(&root).expect("temp dir");
-        let script_path = root.join("echo-mcp.sh");
-        fs::write(
-            &script_path,
-            "#!/bin/sh\nprintf 'READY:%s\\n' \"$MCP_TEST_TOKEN\"\nIFS= read -r line\nprintf 'ECHO:%s\\n' \"$line\"\n",
-        )
-        .expect("write script");
-        let mut permissions = fs::metadata(&script_path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod");
+        let script_path = root.join(if cfg!(windows) {
+            "echo-mcp.cmd"
+        } else {
+            "echo-mcp.sh"
+        });
+        let script = if cfg!(windows) {
+            "@echo off\r\necho READY:%MCP_TEST_TOKEN%\r\nset /p line=\r\necho ECHO:%line%\r\n"
+        } else {
+            "#!/bin/sh\nprintf 'READY:%s\\n' \"$MCP_TEST_TOKEN\"\nIFS= read -r line\nprintf 'ECHO:%s\\n' \"$line\"\n"
+        };
+        fs::write(&script_path, script).expect("write script");
+        chmod_executable(&script_path);
         script_path
     }
 
@@ -1498,9 +1537,7 @@ mod tests {
         ]
         .join("\n");
         fs::write(&script_path, script).expect("write script");
-        let mut permissions = fs::metadata(&script_path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod");
+        chmod_executable(&script_path);
         script_path
     }
 
@@ -1632,9 +1669,7 @@ mod tests {
         ]
         .join("\n");
         fs::write(&script_path, script).expect("write script");
-        let mut permissions = fs::metadata(&script_path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod");
+        chmod_executable(&script_path);
         script_path
     }
 
@@ -1757,18 +1792,17 @@ mod tests {
         ]
         .join("\n");
         fs::write(&script_path, script).expect("write script");
-        let mut permissions = fs::metadata(&script_path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod");
+        chmod_executable(&script_path);
         script_path
     }
 
     fn sample_bootstrap(script_path: &Path) -> McpClientBootstrap {
+        let (command, args) = shell_script_command(script_path);
         let config = ScopedMcpServerConfig {
             scope: ConfigSource::Local,
             config: McpServerConfig::Stdio(McpStdioServerConfig {
-                command: "/bin/sh".to_string(),
-                args: vec![script_path.to_string_lossy().into_owned()],
+                command,
+                args,
                 env: BTreeMap::from([("MCP_TEST_TOKEN".to_string(), "secret-value".to_string())]),
                 tool_call_timeout_ms: None,
             }),
@@ -1785,7 +1819,7 @@ mod tests {
         env: BTreeMap<String, String>,
     ) -> crate::mcp_client::McpStdioTransport {
         crate::mcp_client::McpStdioTransport {
-            command: "python3".to_string(),
+            command: python_command(),
             args: vec![script_path.to_string_lossy().into_owned()],
             env,
             tool_call_timeout_ms: None,
@@ -1834,7 +1868,7 @@ mod tests {
         ScopedMcpServerConfig {
             scope: ConfigSource::Local,
             config: McpServerConfig::Stdio(McpStdioServerConfig {
-                command: "python3".to_string(),
+                command: python_command(),
                 args: vec![script_path.to_string_lossy().into_owned()],
                 env,
                 tool_call_timeout_ms: None,
@@ -1854,7 +1888,7 @@ mod tests {
             let mut process = spawn_mcp_stdio_process(&bootstrap).expect("spawn stdio process");
 
             let ready = process.read_line().await.expect("read ready");
-            assert_eq!(ready, "READY:secret-value\n");
+            assert_output_line(&ready, "READY:secret-value");
 
             process
                 .write_line("ping from client")
@@ -1862,7 +1896,7 @@ mod tests {
                 .expect("write line");
 
             let echoed = process.read_line().await.expect("read echo");
-            assert_eq!(echoed, "ECHO:ping from client\n");
+            assert_output_line(&echoed, "ECHO:ping from client");
 
             let status = process.wait().await.expect("wait for exit");
             assert!(status.success());
@@ -2052,15 +2086,16 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let script_path = write_echo_script();
+            let (command, args) = shell_script_command(&script_path);
             let transport = crate::mcp_client::McpStdioTransport {
-                command: "/bin/sh".to_string(),
-                args: vec![script_path.to_string_lossy().into_owned()],
+                command,
+                args,
                 env: BTreeMap::from([("MCP_TEST_TOKEN".to_string(), "direct-secret".to_string())]),
                 tool_call_timeout_ms: None,
             };
             let mut process = McpStdioProcess::spawn(&transport).expect("spawn transport directly");
             let ready = process.read_available().await.expect("read ready");
-            assert_eq!(String::from_utf8_lossy(&ready), "READY:direct-secret\n");
+            assert_output_line(&String::from_utf8_lossy(&ready), "READY:direct-secret");
             process.terminate().await.expect("terminate child");
             let _ = process.wait().await.expect("wait after kill");
 
@@ -2312,7 +2347,7 @@ mod tests {
                 ScopedMcpServerConfig {
                     scope: ConfigSource::Local,
                     config: McpServerConfig::Stdio(McpStdioServerConfig {
-                        command: "python3".to_string(),
+                        command: python_command(),
                         args: vec![script_path.to_string_lossy().into_owned()],
                         env: BTreeMap::from([(
                             "MCP_TOOL_CALL_DELAY_MS".to_string(),
@@ -2365,7 +2400,7 @@ mod tests {
                 ScopedMcpServerConfig {
                     scope: ConfigSource::Local,
                     config: McpServerConfig::Stdio(McpStdioServerConfig {
-                        command: "python3".to_string(),
+                        command: python_command(),
                         args: vec![script_path.to_string_lossy().into_owned()],
                         env: BTreeMap::from([(
                             "MCP_INVALID_TOOL_CALL_RESPONSE".to_string(),
@@ -2676,9 +2711,7 @@ mod tests {
         ]
         .join("\n");
         fs::write(&script_path, script).expect("write script");
-        let mut permissions = fs::metadata(&script_path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod");
+        chmod_executable(&script_path);
         script_path
     }
 
@@ -2703,8 +2736,8 @@ mod tests {
                     ScopedMcpServerConfig {
                         scope: ConfigSource::Local,
                         config: McpServerConfig::Stdio(McpStdioServerConfig {
-                            command: broken_script_path.display().to_string(),
-                            args: Vec::new(),
+                            command: python_command(),
+                            args: vec![broken_script_path.to_string_lossy().into_owned()],
                             env: BTreeMap::new(),
                             tool_call_timeout_ms: None,
                         }),

@@ -228,7 +228,7 @@ export ANTHROPIC_AUTH_TOKEN="anthropic-oauth-or-proxy-bearer-token"
 
 **Why this matters:** if you paste an `sk-ant-*` key into `ANTHROPIC_AUTH_TOKEN`, Anthropic's API will return `401 Invalid bearer token` because `sk-ant-*` keys are rejected over the Bearer header. The fix is a one-line env var swap — move the key to `ANTHROPIC_API_KEY`. Recent `claw` builds detect this exact shape (401 + `sk-ant-*` in the Bearer slot) and append a hint to the error message pointing at the fix.
 
-**If you meant a different provider:** if `claw` reports missing Anthropic credentials but you already have `OPENAI_API_KEY`, `XAI_API_KEY`, or `DASHSCOPE_API_KEY` exported, you most likely forgot to prefix the model name with the provider's routing prefix. Use `--model openai/gpt-4.1-mini` (OpenAI-compat / OpenRouter / Ollama), `--model grok` (xAI), or `--model qwen-plus` (DashScope) and the prefix router will select the right backend regardless of the ambient credentials. The error message now includes a hint that names the detected env var.
+**If you meant a different provider:** if `claw` reports missing Anthropic credentials but you already have `OPENAI_API_KEY`, `XAI_API_KEY`, `DASHSCOPE_API_KEY`, `DEEPSEEK_API_KEY`, `MINIMAX_API_KEY`, or `MOONSHOT_API_KEY` exported, you most likely forgot to use a provider routing prefix. Use `--model openai/gpt-4.1-mini`, `--model xai/grok-3`, `--model qwen/qwen-max`, `--model deepseek/deepseek-chat`, `--model minimax/MiniMax-M2.7`, or `--model moonshot/moonshot-v1-8k` and the prefix router will select the right backend regardless of ambient credentials. The error message includes a hint that names the detected env var.
 
 ## Local Models
 
@@ -291,9 +291,57 @@ Model names starting with `qwen/` or `qwen-` are automatically routed to the Das
 
 Reasoning variants (`qwen-qwq-*`, `qwq-*`, `*-thinking`) automatically strip `temperature`/`top_p`/`frequency_penalty`/`presence_penalty` before the request hits the wire (these params are rejected by reasoning models).
 
+### DeepSeek
+
+```bash
+export DEEPSEEK_API_KEY="sk-..."
+
+cd rust
+./target/debug/claw --model "deepseek/deepseek-chat" prompt "hello"
+# or:
+./target/debug/claw --model "deepseek-reasoner" prompt "think through this"
+```
+
+Model names starting with `deepseek/` or `deepseek-` route to DeepSeek's OpenAI-compatible endpoint. `DEEPSEEK_BASE_URL` overrides the default `https://api.deepseek.com`.
+
+### MiniMax
+
+```bash
+export MINIMAX_API_KEY="sk-..."
+
+cd rust
+./target/debug/claw --model "minimax/MiniMax-M2.7" prompt "hello"
+```
+
+Model names starting with `minimax/` or `minimax-` route to MiniMax's OpenAI-compatible endpoint. `MINIMAX_BASE_URL` overrides the default `https://api.minimaxi.com/v1`.
+
+### Moonshot AI
+
+```bash
+export MOONSHOT_API_KEY="sk-..."
+
+cd rust
+./target/debug/claw --model "moonshot/moonshot-v1-8k" prompt "hello"
+```
+
+Model names starting with `moonshot/` or `moonshot-` route to Moonshot AI's OpenAI-compatible endpoint. `MOONSHOT_BASE_URL` overrides the default `https://api.moonshot.cn/v1`. Bare `kimi-*` names currently route through DashScope; use an explicit `moonshot/` prefix when you want Moonshot's endpoint.
+
+### OpenAI Responses API
+
+```bash
+export OPENAI_API_KEY="sk-..."
+
+cd rust
+./target/debug/claw --model "responses/gpt-5.5" prompt "hello"
+# equivalent routing prefix:
+./target/debug/claw --model "openai-responses/gpt-5.5" prompt "hello"
+```
+
+Use `responses/` or `openai-responses/` when a provider/model needs the OpenAI `/v1/responses` wire format instead of `/v1/chat/completions`. `OPENAI_BASE_URL` still overrides the default `https://api.openai.com/v1`.
+
 ## Supported Providers & Models
 
-`claw` has three built-in provider backends. The provider is selected automatically based on the model name, falling back to whichever credential is present in the environment.
+`claw` has built-in provider presets. The provider is selected automatically based on the resolved model name, falling back to whichever credential is present in the environment.
 
 ### Provider matrix
 
@@ -303,10 +351,61 @@ Reasoning variants (`qwen-qwq-*`, `qwq-*`, `*-thinking`) automatically strip `te
 | **xAI** | OpenAI-compatible | `XAI_API_KEY` | `XAI_BASE_URL` | `https://api.x.ai/v1` |
 | **OpenAI-compatible** | OpenAI Chat Completions | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
 | **DashScope** (Alibaba) | OpenAI-compatible | `DASHSCOPE_API_KEY` | `DASHSCOPE_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| **DeepSeek** | OpenAI Chat Completions | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` |
+| **MiniMax** | OpenAI Chat Completions | `MINIMAX_API_KEY` | `MINIMAX_BASE_URL` | `https://api.minimaxi.com/v1` |
+| **Moonshot AI** | OpenAI Chat Completions | `MOONSHOT_API_KEY` | `MOONSHOT_BASE_URL` | `https://api.moonshot.cn/v1` |
+| **Custom OpenAI Responses** | OpenAI Responses API | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
 
-The OpenAI-compatible backend also serves as the gateway for **OpenRouter**, **Ollama**, and any other service that speaks the OpenAI `/v1/chat/completions` wire format — just point `OPENAI_BASE_URL` at the service.
+The OpenAI-compatible backend also serves as the gateway for **OpenRouter**, **Ollama**, and any other service that speaks the OpenAI `/v1/chat/completions` wire format; just point `OPENAI_BASE_URL` at the service.
 
-**Model-name prefix routing:** If a model name starts with `openai/`, `gpt-`, `qwen/`, or `qwen-`, the provider is selected by the prefix regardless of which env vars are set. This prevents accidental misrouting to Anthropic when multiple credentials exist in the environment.
+**Model-name prefix routing:** If a model name starts with a built-in routing prefix, the provider is selected by the prefix regardless of which env vars are set. This prevents accidental misrouting when multiple credentials exist in the environment.
+
+Current built-in routing prefixes are:
+
+| Provider preset | Routing prefixes |
+|---|---|
+| Anthropic | `claude` |
+| OpenAI-compatible | `openai/`, `gpt-`, `o1`, `o3`, `o4` |
+| xAI | `xai/`, `grok` |
+| DashScope | `qwen/`, `qwen-`, `kimi/`, `kimi-` |
+| DeepSeek | `deepseek/`, `deepseek-` |
+| MiniMax | `minimax/`, `minimax-` |
+| Moonshot AI | `moonshot/`, `moonshot-` |
+| Custom OpenAI Responses | `openai-responses/`, `responses/` |
+
+Provider ids used by `claw provider show <id>` are `anthropic`, `openai`, `xai`, `dashscope`, `deepseek`, `minimax`, `moonshot`, and `custom-openai-responses`.
+
+Provider prefixes such as `openai/`, `deepseek/`, `minimax/`, and `moonshot/` are stripped before the wire request is sent; they only choose transport and credentials.
+
+### Provider introspection and activation
+
+Use the provider commands to inspect routing without printing secret values:
+
+```bash
+cd rust
+./target/debug/claw providers
+./target/debug/claw provider show deepseek --output-format json
+```
+
+Activation validates provider/model routing, checks whether the relevant env vars are present without printing values, and writes the selected model to `.claw/settings.local.json`:
+
+```bash
+./target/debug/claw provider activate deepseek --model deepseek/deepseek-chat
+```
+
+To check the same provider/model/env-var wiring without network calls or file writes, use:
+
+```bash
+./target/debug/claw provider test deepseek --model deepseek/deepseek-chat
+```
+
+Use `--dry-run` to preview the same plan without changing files:
+
+```bash
+./target/debug/claw provider activate deepseek --model deepseek/deepseek-chat --dry-run
+```
+
+Activation writes only the `model` key. API keys and base URLs stay in environment variables such as `DEEPSEEK_API_KEY` and `DEEPSEEK_BASE_URL`.
 
 ### Tested models and aliases
 
@@ -341,10 +440,14 @@ Local project settings override user-level settings. Aliases resolve through the
 
 ### How provider detection works
 
-1. If the resolved model name starts with `claude` → Anthropic.
-2. If it starts with `grok` → xAI.
-3. Otherwise, `claw` checks which credential is set: `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` first, then `OPENAI_API_KEY`, then `XAI_API_KEY`.
-4. If nothing matches, it defaults to Anthropic.
+1. Resolve built-in and user-defined model aliases.
+2. Match the resolved model against built-in provider presets and routing prefixes.
+3. If no prefix matches, inspect available credential env vars as a fallback.
+4. If nothing matches, default to Anthropic.
+
+Use `claw providers` when in doubt; it lists provider ids, API formats, env var names, default base URLs, and model prefixes without reading or printing secret values.
+
+For implementation details and model-specific compatibility rules, see [`docs/MODEL_COMPATIBILITY.md`](./docs/MODEL_COMPATIBILITY.md).
 
 ## FAQ
 

@@ -1988,8 +1988,7 @@ fn git_ref_exists(reference: &str) -> bool {
     Command::new("git")
         .args(["rev-parse", "--verify", "--quiet", reference])
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|output| output.status.success())
 }
 
 fn git_stdout(args: &[&str]) -> Option<String> {
@@ -5913,12 +5912,25 @@ fn detect_powershell_shell() -> std::io::Result<&'static str> {
 }
 
 fn command_exists(command: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-lc")
-        .arg(format!("command -v {command} >/dev/null 2>&1"))
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        std::process::Command::new("where")
+            .arg(command)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("sh")
+            .arg("-lc")
+            .arg(format!("command -v {command} >/dev/null 2>&1"))
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6153,6 +6165,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn json_path_ends_with(value: &serde_json::Value, suffix: &str) -> bool {
+        let path = value.as_str().expect("path").replace('\\', "/");
+        path.ends_with(&suffix.replace('\\', "/"))
+    }
+
     #[test]
     fn env_guard_recovers_after_poisoning() {
         let poisoned = std::thread::spawn(|| {
@@ -6338,7 +6355,8 @@ mod tests {
         fs::create_dir_all(&claw_dir).expect("create .claw dir");
         // Use the actual OS temp dir so the worktree path matches the allowlist
         let tmp_root = std::env::temp_dir().to_str().expect("utf-8").to_string();
-        let settings = format!("{{\"trustedRoots\": [\"{tmp_root}\"]}}");
+        let settings = serde_json::to_string(&json!({ "trustedRoots": [tmp_root] }))
+            .expect("trusted roots settings should serialize");
         fs::write(claw_dir.join("settings.json"), settings).expect("write settings");
 
         // WorkerCreate with no per-call trusted_roots — config should supply them
@@ -7308,10 +7326,7 @@ mod tests {
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
         assert_eq!(output["skill"], "help");
-        assert!(output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with("/help/SKILL.md"));
+        assert!(json_path_ends_with(&output["path"], "/help/SKILL.md"));
         assert!(output["prompt"]
             .as_str()
             .expect("prompt")
@@ -7327,10 +7342,10 @@ mod tests {
         let dollar_output: serde_json::Value =
             serde_json::from_str(&dollar_result).expect("valid json");
         assert_eq!(dollar_output["skill"], "$help");
-        assert!(dollar_output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with("/help/SKILL.md"));
+        assert!(json_path_ends_with(
+            &dollar_output["path"],
+            "/help/SKILL.md"
+        ));
 
         if let Some(home) = original_home {
             std::env::set_var("HOME", home);
@@ -7366,19 +7381,19 @@ mod tests {
             .expect("project-local skill should resolve");
         let skill_output: serde_json::Value =
             serde_json::from_str(&skill_result).expect("valid json");
-        assert!(skill_output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with(".claw/skills/plan/SKILL.md"));
+        assert!(json_path_ends_with(
+            &skill_output["path"],
+            ".claw/skills/plan/SKILL.md"
+        ));
 
         let command_result = execute_tool("Skill", &json!({ "skill": "/handoff" }))
             .expect("legacy command should resolve");
         let command_output: serde_json::Value =
             serde_json::from_str(&command_result).expect("valid json");
-        assert!(command_output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with(".claw/commands/handoff.md"));
+        assert!(json_path_ends_with(
+            &command_output["path"],
+            ".claw/commands/handoff.md"
+        ));
 
         std::env::set_current_dir(&original_dir).expect("restore cwd");
         fs::remove_dir_all(root).expect("temp project should clean up");
@@ -7413,10 +7428,10 @@ mod tests {
             .expect("project-local skill should resolve");
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
-        assert!(output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with(".claude/skills/trace/SKILL.md"));
+        assert!(json_path_ends_with(
+            &output["path"],
+            ".claude/skills/trace/SKILL.md"
+        ));
         assert_eq!(output["description"], "Project-local trace helper");
 
         std::env::set_current_dir(&original_dir).expect("restore cwd");
@@ -7475,15 +7490,15 @@ mod tests {
         let omc_output: serde_json::Value = serde_json::from_str(&omc_result).expect("valid json");
         let agents_output: serde_json::Value =
             serde_json::from_str(&agents_result).expect("valid json");
-        assert!(omc_output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with(".omc/skills/hud/SKILL.md"));
+        assert!(json_path_ends_with(
+            &omc_output["path"],
+            ".omc/skills/hud/SKILL.md"
+        ));
         assert_eq!(omc_output["description"], "Project-local OMC HUD helper");
-        assert!(agents_output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with(".agents/skills/trace/SKILL.md"));
+        assert!(json_path_ends_with(
+            &agents_output["path"],
+            ".agents/skills/trace/SKILL.md"
+        ));
         assert_eq!(
             agents_output["description"],
             "Project-local agents compatibility helper"
@@ -7535,10 +7550,10 @@ mod tests {
             .expect("learned skill should resolve");
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
-        assert!(output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with("skills/omc-learned/learned/SKILL.md"));
+        assert!(json_path_ends_with(
+            &output["path"],
+            "skills/omc-learned/learned/SKILL.md"
+        ));
         assert_eq!(output["description"], "Learned OMC skill");
 
         match original_home {
@@ -7594,20 +7609,20 @@ mod tests {
             execute_tool("Skill", &json!({ "skill": "statusline" })).expect("direct skill");
         let direct_skill_output: serde_json::Value =
             serde_json::from_str(&direct_skill).expect("valid skill json");
-        assert!(direct_skill_output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with("skills/statusline/SKILL.md"));
+        assert!(json_path_ends_with(
+            &direct_skill_output["path"],
+            "skills/statusline/SKILL.md"
+        ));
         assert_eq!(direct_skill_output["description"], "Claude config skill");
 
         let legacy_command =
             execute_tool("Skill", &json!({ "skill": "doctor-check" })).expect("direct command");
         let legacy_command_output: serde_json::Value =
             serde_json::from_str(&legacy_command).expect("valid command json");
-        assert!(legacy_command_output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with("commands/doctor-check.md"));
+        assert!(json_path_ends_with(
+            &legacy_command_output["path"],
+            "commands/doctor-check.md"
+        ));
         assert_eq!(
             legacy_command_output["description"],
             "Claude config command"
@@ -7661,10 +7676,10 @@ mod tests {
             .expect("legacy command markdown should resolve");
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
-        assert!(output["path"]
-            .as_str()
-            .expect("path")
-            .ends_with(".claude/commands/team.md"));
+        assert!(json_path_ends_with(
+            &output["path"],
+            ".claude/commands/team.md"
+        ));
         assert_eq!(output["description"], "Legacy team workflow");
 
         std::env::set_current_dir(&original_dir).expect("restore cwd");
@@ -8610,13 +8625,29 @@ mod tests {
 
     #[test]
     fn bash_tool_reports_success_exit_failure_timeout_and_background() {
-        let success = execute_tool("bash", &json!({ "command": "printf 'hello'" }))
+        #[cfg(windows)]
+        const SUCCESS_COMMAND: &str = "echo hello";
+        #[cfg(not(windows))]
+        const SUCCESS_COMMAND: &str = "printf 'hello'";
+        #[cfg(windows)]
+        const FAILURE_COMMAND: &str = "echo oops 1>&2 & exit /b 7";
+        #[cfg(not(windows))]
+        const FAILURE_COMMAND: &str = "printf 'oops' >&2; exit 7";
+        #[cfg(windows)]
+        const SLEEP_COMMAND: &str = "ping -n 2 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        const SLEEP_COMMAND: &str = "sleep 1";
+
+        let success = execute_tool("bash", &json!({ "command": SUCCESS_COMMAND }))
             .expect("bash should succeed");
         let success_output: serde_json::Value = serde_json::from_str(&success).expect("json");
-        assert_eq!(success_output["stdout"], "hello");
+        assert_eq!(
+            success_output["stdout"].as_str().expect("stdout").trim(),
+            "hello"
+        );
         assert_eq!(success_output["interrupted"], false);
 
-        let failure = execute_tool("bash", &json!({ "command": "printf 'oops' >&2; exit 7" }))
+        let failure = execute_tool("bash", &json!({ "command": FAILURE_COMMAND }))
             .expect("bash failure should still return structured output");
         let failure_output: serde_json::Value = serde_json::from_str(&failure).expect("json");
         assert_eq!(failure_output["returnCodeInterpretation"], "exit_code:7");
@@ -8625,7 +8656,7 @@ mod tests {
             .expect("stderr")
             .contains("oops"));
 
-        let timeout = execute_tool("bash", &json!({ "command": "sleep 1", "timeout": 10 }))
+        let timeout = execute_tool("bash", &json!({ "command": SLEEP_COMMAND, "timeout": 10 }))
             .expect("bash timeout should return output");
         let timeout_output: serde_json::Value = serde_json::from_str(&timeout).expect("json");
         assert_eq!(timeout_output["interrupted"], true);
@@ -8637,7 +8668,7 @@ mod tests {
 
         let background = execute_tool(
             "bash",
-            &json!({ "command": "sleep 1", "run_in_background": true }),
+            &json!({ "command": SLEEP_COMMAND, "run_in_background": true }),
         )
         .expect("bash background should succeed");
         let background_output: serde_json::Value = serde_json::from_str(&background).expect("json");
@@ -8861,10 +8892,10 @@ mod tests {
             .expect("glob should succeed");
         let globbed_output: serde_json::Value = serde_json::from_str(&globbed).expect("json");
         assert_eq!(globbed_output["numFiles"], 1);
-        assert!(globbed_output["filenames"][0]
-            .as_str()
-            .expect("filename")
-            .ends_with("nested/lib.rs"));
+        assert!(json_path_ends_with(
+            &globbed_output["filenames"][0],
+            "nested/lib.rs"
+        ));
 
         let glob_error = execute_tool("glob_search", &json!({ "pattern": "[" }))
             .expect_err("invalid glob should fail");
@@ -9232,6 +9263,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn powershell_runs_via_stub_shell() {
         let _guard = env_lock()
             .lock()
@@ -9397,15 +9429,20 @@ printf 'pwsh:%s' "$1"
 
     #[test]
     fn given_no_enforcer_when_bash_then_executes_normally() {
+        #[cfg(windows)]
+        const COMMAND: &str = "echo ok";
+        #[cfg(not(windows))]
+        const COMMAND: &str = "printf 'ok'";
+
         let _guard = env_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let registry = super::GlobalToolRegistry::builtin();
         let result = registry
-            .execute("bash", &json!({ "command": "printf 'ok'" }))
+            .execute("bash", &json!({ "command": COMMAND }))
             .expect("bash should succeed without enforcer");
         let output: serde_json::Value = serde_json::from_str(&result).expect("json");
-        assert_eq!(output["stdout"], "ok");
+        assert_eq!(output["stdout"].as_str().expect("stdout").trim(), "ok");
     }
 
     #[test]

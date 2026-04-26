@@ -64,6 +64,57 @@ async fn send_message_uses_openai_compatible_endpoint_and_auth() {
 }
 
 #[tokio::test]
+async fn send_message_preserves_request_id_from_provider_error() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let body = concat!(
+        "{",
+        "\"error\":{",
+        "\"message\":\"model is not available\",",
+        "\"type\":\"invalid_request_error\"",
+        "}",
+        "}"
+    );
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response_with_headers(
+            "400 Bad Request",
+            "application/json",
+            body,
+            &[("x-request-id", "req_error_123")],
+        )],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("xai-test-key", OpenAiCompatConfig::xai())
+        .with_base_url(server.base_url());
+    let error = client
+        .send_message(&sample_request(false))
+        .await
+        .expect_err("provider error should surface as ApiError::Api");
+
+    match error {
+        ApiError::Api {
+            status,
+            error_type,
+            message,
+            request_id,
+            retryable,
+            ..
+        } => {
+            assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+            assert_eq!(error_type.as_deref(), Some("invalid_request_error"));
+            assert_eq!(message.as_deref(), Some("model is not available"));
+            assert_eq!(request_id.as_deref(), Some("req_error_123"));
+            assert!(!retryable);
+        }
+        other => panic!("expected ApiError::Api, got {other:?}"),
+    }
+
+    let captured = state.lock().await;
+    assert_eq!(captured.len(), 1);
+}
+
+#[tokio::test]
 async fn send_message_blocks_oversized_xai_requests_before_the_http_call() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let server = spawn_server(
@@ -136,6 +187,54 @@ async fn send_message_accepts_full_chat_completions_endpoint_override() {
 }
 
 #[tokio::test]
+async fn send_message_uses_forced_responses_endpoint_and_strips_prefix() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let body = concat!(
+        "{",
+        "\"id\":\"resp_forced\",",
+        "\"model\":\"gpt-5.5\",",
+        "\"status\":\"completed\",",
+        "\"output\":[{",
+        "\"type\":\"message\",",
+        "\"role\":\"assistant\",",
+        "\"content\":[{\"type\":\"output_text\",\"text\":\"Responses works\"}]",
+        "}],",
+        "\"usage\":{\"input_tokens\":12,\"output_tokens\":4}",
+        "}"
+    );
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response("200 OK", "application/json", body)],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai_responses())
+        .with_base_url(server.base_url());
+    let mut request = sample_request(false);
+    request.model = "responses/gpt-5.5".to_string();
+    let response = client
+        .send_message(&request)
+        .await
+        .expect("responses request should succeed");
+
+    assert_eq!(response.model, "gpt-5.5");
+    assert_eq!(
+        response.content,
+        vec![OutputContentBlock::Text {
+            text: "Responses works".to_string(),
+        }]
+    );
+
+    let captured = state.lock().await;
+    let request = captured.first().expect("server should capture request");
+    assert_eq!(request.path, "/responses");
+    let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
+    assert_eq!(body["model"], json!("gpt-5.5"));
+    assert_eq!(body["input"][0]["role"], json!("user"));
+    assert_eq!(body["tools"][0]["type"], json!("function"));
+}
+
+#[tokio::test]
 async fn stream_message_normalizes_text_and_multiple_tool_calls() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let sse = concat!(
@@ -186,43 +285,43 @@ async fn stream_message_normalizes_text_and_multiple_tool_calls() {
     ));
     assert!(matches!(
         events[3],
-        StreamEvent::ContentBlockStart(ContentBlockStartEvent {
-            index: 1,
-            content_block: OutputContentBlock::ToolUse { .. },
-        })
+        StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 0 })
     ));
     assert!(matches!(
         events[4],
-        StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+        StreamEvent::ContentBlockStart(ContentBlockStartEvent {
             index: 1,
-            delta: ContentBlockDelta::InputJsonDelta { .. },
+            content_block: OutputContentBlock::ToolUse { .. },
         })
     ));
     assert!(matches!(
         events[5],
+        StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+            index: 1,
+            delta: ContentBlockDelta::InputJsonDelta { .. },
+        })
+    ));
+    assert!(matches!(
+        events[6],
         StreamEvent::ContentBlockStart(ContentBlockStartEvent {
             index: 2,
             content_block: OutputContentBlock::ToolUse { .. },
         })
     ));
     assert!(matches!(
-        events[6],
+        events[7],
         StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
             index: 2,
             delta: ContentBlockDelta::InputJsonDelta { .. },
         })
     ));
     assert!(matches!(
-        events[7],
+        events[8],
         StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 1 })
     ));
     assert!(matches!(
-        events[8],
-        StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 2 })
-    ));
-    assert!(matches!(
         events[9],
-        StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 0 })
+        StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 2 })
     ));
     assert!(matches!(events[10], StreamEvent::MessageDelta(_)));
     assert!(matches!(events[11], StreamEvent::MessageStop(_)));
@@ -231,6 +330,151 @@ async fn stream_message_normalizes_text_and_multiple_tool_calls() {
     let request = captured.first().expect("captured request");
     assert_eq!(request.path, "/chat/completions");
     assert!(request.body.contains("\"stream\":true"));
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn stream_message_uses_forced_responses_endpoint_and_final_usage() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream\",\"model\":\"gpt-5.5\",\"status\":\"in_progress\",\"usage\":null}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\",\"output_index\":0,\"content_index\":0}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream\",\"model\":\"gpt-5.5\",\"status\":\"completed\",\"usage\":{\"input_tokens\":6,\"output_tokens\":2}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response_with_headers(
+            "200 OK",
+            "text/event-stream",
+            sse,
+            &[("x-request-id", "req_responses_stream")],
+        )],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai_responses())
+        .with_base_url(server.base_url());
+    let mut request = sample_request(true);
+    request.model = "openai-responses/gpt-5.5".to_string();
+    let mut stream = client
+        .stream_message(&request)
+        .await
+        .expect("responses stream should start");
+
+    assert_eq!(stream.request_id(), Some("req_responses_stream"));
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.expect("event should parse") {
+        events.push(event);
+    }
+
+    assert_eq!(events.len(), 6);
+    assert!(matches!(events[0], StreamEvent::MessageStart(_)));
+    assert!(matches!(
+        events[1],
+        StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+            content_block: OutputContentBlock::Text { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        events[2],
+        StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+            delta: ContentBlockDelta::TextDelta { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        events[3],
+        StreamEvent::ContentBlockStop(ContentBlockStopEvent { index: 0 })
+    ));
+    match &events[4] {
+        StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) => {
+            assert_eq!(usage.input_tokens, 6);
+            assert_eq!(usage.output_tokens, 2);
+        }
+        other => panic!("expected message delta, got {other:?}"),
+    }
+    assert!(matches!(events[5], StreamEvent::MessageStop(_)));
+
+    let captured = state.lock().await;
+    let request = captured.first().expect("captured request");
+    assert_eq!(request.path, "/responses");
+    let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
+    assert_eq!(body["model"], json!("gpt-5.5"));
+    assert_eq!(body["stream"], json!(true));
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn responses_stream_closes_reasoning_and_text_before_tool_use_over_http() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_matrix\",\"model\":\"gpt-5.5\",\"status\":\"in_progress\",\"usage\":null}}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Need a plan\",\"output_index\":0,\"summary_index\":0}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"I'll search\",\"output_index\":1,\"content_index\":0}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"in_progress\",\"arguments\":\"{\\\"q\\\":\\\"test\\\"}\",\"call_id\":\"call_1\",\"name\":\"search\"},\"output_index\":2}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"q\\\":\\\"test\\\"}\",\"call_id\":\"call_1\",\"name\":\"search\"},\"output_index\":2}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_matrix\",\"model\":\"gpt-5.5\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai_responses())
+        .with_base_url(server.base_url());
+    let mut request = sample_request(true);
+    request.model = "responses/gpt-5.5".to_string();
+    let mut stream = client
+        .stream_message(&request)
+        .await
+        .expect("responses stream should start");
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.expect("event should parse") {
+        events.push(event);
+    }
+
+    let (thinking_start, thinking_index) = content_block_start_position(&events, |content_block| {
+        matches!(content_block, OutputContentBlock::Thinking { .. })
+    });
+    let (text_start, text_index) = content_block_start_position(&events, |content_block| {
+        matches!(content_block, OutputContentBlock::Text { .. })
+    });
+    let (tool_start, tool_index) = content_block_start_position(&events, |content_block| {
+        matches!(content_block, OutputContentBlock::ToolUse { .. })
+    });
+    let thinking_stop = content_block_stop_position(&events, thinking_index);
+    let text_stop = content_block_stop_position(&events, text_index);
+    let tool_stop = content_block_stop_position(&events, tool_index);
+
+    assert!(thinking_start < thinking_stop);
+    assert!(thinking_stop < text_start);
+    assert!(text_start < text_stop);
+    assert!(text_stop < tool_start);
+    assert!(tool_start < tool_stop);
+    match events.last().expect("last event") {
+        StreamEvent::MessageStop(_) => {}
+        other => panic!("expected message stop, got {other:?}"),
+    }
+    match events.iter().rev().nth(1).expect("penultimate event") {
+        StreamEvent::MessageDelta(MessageDeltaEvent { delta, usage }) => {
+            assert_eq!(delta.stop_reason.as_deref(), Some("tool_use"));
+            assert_eq!(usage.input_tokens, 10);
+            assert_eq!(usage.output_tokens, 5);
+        }
+        other => panic!("expected message delta, got {other:?}"),
+    }
+
+    let captured = state.lock().await;
+    let request = captured.first().expect("captured request");
+    assert_eq!(request.path, "/responses");
+    let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
+    assert_eq!(body["model"], json!("gpt-5.5"));
 }
 
 #[allow(clippy::await_holding_lock)]
@@ -473,6 +717,36 @@ fn http_response_with_headers(
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+fn content_block_start_position<F>(events: &[StreamEvent], matches_content_block: F) -> (usize, u32)
+where
+    F: Fn(&OutputContentBlock) -> bool,
+{
+    events
+        .iter()
+        .enumerate()
+        .find_map(|(position, event)| match event {
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                index,
+                content_block,
+            }) if matches_content_block(content_block) => Some((position, *index)),
+            _ => None,
+        })
+        .expect("content block start should exist")
+}
+
+fn content_block_stop_position(events: &[StreamEvent], target_index: u32) -> usize {
+    events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                StreamEvent::ContentBlockStop(ContentBlockStopEvent { index })
+                    if *index == target_index
+            )
+        })
+        .expect("content block stop should exist")
 }
 
 fn sample_request(stream: bool) -> MessageRequest {

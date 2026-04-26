@@ -1,236 +1,135 @@
 # Model Compatibility Guide
 
-This document describes model-specific handling in the OpenAI-compatible provider. When adding new models or providers, review this guide to ensure proper compatibility.
+This document describes provider routing and model-specific handling in the Rust API layer. The implementation source of truth is:
 
-## Table of Contents
-
-- [Overview](#overview)
-- [Model-Specific Handling](#model-specific-handling)
-  - [Kimi Models (is_error Exclusion)](#kimi-models-is_error-exclusion)
-  - [Reasoning Models (Tuning Parameter Stripping)](#reasoning-models-tuning-parameter-stripping)
-  - [GPT-5 (max_completion_tokens)](#gpt-5-max_completion_tokens)
-  - [Qwen Models (DashScope Routing)](#qwen-models-dashscope-routing)
-- [Implementation Details](#implementation-details)
-- [Adding New Models](#adding-new-models)
-- [Testing](#testing)
+- `rust/crates/api/src/providers/presets.rs`
+- `rust/crates/api/src/providers/mod.rs`
+- `rust/crates/api/src/providers/openai_compat.rs`
 
 ## Overview
 
-The `openai_compat.rs` provider translates Claude Code's internal message format to OpenAI-compatible chat completion requests. Different models have varying requirements for:
+`claw` normalizes internal Claude-style messages into one of three provider API formats:
 
-- Tool result message fields (`is_error`)
-- Sampling parameters (temperature, top_p, etc.)
-- Token limit fields (`max_tokens` vs `max_completion_tokens`)
-- Base URL routing
+| API format | Wire endpoint | Typical provider presets |
+|---|---|---|
+| `anthropic` | `/v1/messages` | Anthropic |
+| `openai_chat` | `/v1/chat/completions` | OpenAI-compatible, xAI, DashScope, DeepSeek, MiniMax, Moonshot AI |
+| `openai_responses` | `/v1/responses` | Custom OpenAI Responses |
 
-## Model-Specific Handling
+The routing rule is provider-prefix first, credential-sniffing second. Prefer explicit model prefixes when multiple credentials are present.
 
-### Kimi Models (is_error Exclusion)
+## Built-in Provider Presets
 
-**Affected models:** `kimi-k2.5`, `kimi-k1.5`, `kimi-moonshot`, and any model with `kimi` in the name (case-insensitive)
+| Provider id | Display name | API format | Auth env | Base URL env | Default base URL | Routing prefixes |
+|---|---|---|---|---|---|---|
+| `anthropic` | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | `claude` |
+| `openai` | OpenAI-compatible | `openai_chat` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | `openai/`, `gpt-`, `o1`, `o3`, `o4` |
+| `xai` | xAI | `openai_chat` | `XAI_API_KEY` | `XAI_BASE_URL` | `https://api.x.ai/v1` | `xai/`, `grok` |
+| `dashscope` | Alibaba DashScope | `openai_chat` | `DASHSCOPE_API_KEY` | `DASHSCOPE_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen/`, `qwen-`, `kimi/`, `kimi-` |
+| `deepseek` | DeepSeek | `openai_chat` | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | `deepseek/`, `deepseek-` |
+| `minimax` | MiniMax | `openai_chat` | `MINIMAX_API_KEY` | `MINIMAX_BASE_URL` | `https://api.minimaxi.com/v1` | `minimax/`, `minimax-` |
+| `moonshot` | Moonshot AI | `openai_chat` | `MOONSHOT_API_KEY` | `MOONSHOT_BASE_URL` | `https://api.moonshot.cn/v1` | `moonshot/`, `moonshot-` |
+| `custom-openai-responses` | Custom OpenAI Responses | `openai_responses` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | `openai-responses/`, `responses/` |
 
-**Behavior:** The `is_error` field is **excluded** from tool result messages.
+Provider prefixes are routing hints only. Prefixes such as `openai/`, `deepseek/`, `minimax/`, `moonshot/`, `responses/`, and `openai-responses/` are stripped before the model id is sent to the provider.
 
-**Rationale:** Kimi models (via Moonshot AI and DashScope) reject the `is_error` field with a 400 Bad Request error:
-```json
-{
-  "error": {
-    "type": "invalid_request_error",
-    "message": "Unknown field: is_error"
-  }
-}
-```
+## Model-specific Handling
 
-**Detection:**
-```rust
-fn model_rejects_is_error_field(model: &str) -> bool {
-    let lowered = model.to_ascii_lowercase();
-    let canonical = lowered.rsplit('/').next().unwrap_or(lowered.as_str());
-    canonical.starts_with("kimi-")
-}
-```
+### Kimi Models (`is_error` Exclusion)
 
-**Testing:** See `model_rejects_is_error_field_detects_kimi_models` and related tests in `openai_compat.rs`.
+**Affected models:** model ids whose canonical, prefix-stripped name starts with `kimi-`.
 
----
+**Behavior:** `is_error` is excluded from tool result messages.
+
+**Rationale:** Kimi-compatible endpoints reject the extra `is_error` field in OpenAI-style tool result messages.
+
+**Routing note:** bare `kimi-*` and `kimi/` names currently route through DashScope. Use an explicit `moonshot/` prefix when you want the Moonshot AI endpoint for a Moonshot model id.
 
 ### Reasoning Models (Tuning Parameter Stripping)
 
 **Affected models:**
-- OpenAI: `o1`, `o1-*`, `o3`, `o3-*`, `o4`, `o4-*`
-- xAI: `grok-3-mini`
-- Alibaba DashScope: `qwen-qwq-*`, `qwq-*`, `qwen3-*-thinking`
 
-**Behavior:** The following tuning parameters are **stripped** from requests:
+- OpenAI-style reasoning: `o1*`, `o3*`, `o4*`
+- xAI reasoning: `grok-3-mini`
+- Qwen reasoning: `qwen-qwq*`, `qwq*`
+- Any canonical model name containing `thinking`
+
+**Behavior:** these request fields are stripped:
+
 - `temperature`
 - `top_p`
 - `frequency_penalty`
 - `presence_penalty`
 
-**Rationale:** Reasoning/chain-of-thought models use fixed sampling strategies and reject these parameters with 400 errors.
+**Exception:** `reasoning_effort` is preserved when explicitly set.
 
-**Exception:** `reasoning_effort` is included for compatible models when explicitly set.
+### GPT-5-style Models (`max_completion_tokens`)
 
-**Detection:**
-```rust
-fn is_reasoning_model(model: &str) -> bool {
-    let canonical = model.to_ascii_lowercase()
-        .rsplit('/')
-        .next()
-        .unwrap_or(model);
-    canonical.starts_with("o1")
-        || canonical.starts_with("o3")
-        || canonical.starts_with("o4")
-        || canonical == "grok-3-mini"
-        || canonical.starts_with("qwen-qwq")
-        || canonical.starts_with("qwq")
-        || (canonical.starts_with("qwen3") && canonical.contains("-thinking"))
-}
+**Affected models:** canonical model ids starting with `gpt-5`.
+
+**Behavior:** requests use `max_completion_tokens` instead of legacy `max_tokens`.
+
+### Responses API Models
+
+**Affected models:** model ids starting with `responses/` or `openai-responses/`.
+
+**Behavior:** requests are sent to `/v1/responses`, with top-level `instructions`, `input`, `tools`, and Responses-style streaming normalization.
+
+**When to use:** choose this route when the target provider/model expects the OpenAI Responses API rather than Chat Completions. Use the normal `openai/` or `gpt-*` routes for `/v1/chat/completions`.
+
+## Streaming Invariants
+
+The OpenAI-compatible stream normalizer emits Anthropic-style stream events. Current invariants:
+
+- no overlapping thinking/text/tool content blocks
+- the current content block is stopped before another block type starts
+- split tool-use arguments are emitted before tool-use stop
+- duplicate terminal events are harmless
+- final usage is emitted once via `message_delta`
+- provider request ids are preserved when returned in response headers
+
+## CLI Provider Commands
+
+Inspect built-in provider presets without reading or printing secret values:
+
+```bash
+claw providers
+claw provider show deepseek --output-format json
 ```
 
-**Testing:** See `reasoning_model_strips_tuning_params`, `grok_3_mini_is_reasoning_model`, and `qwen_reasoning_variants_are_detected` tests.
+Activate provider routing by writing the selected model to `.claw/settings.local.json`:
 
----
-
-### GPT-5 (max_completion_tokens)
-
-**Affected models:** All models starting with `gpt-5`
-
-**Behavior:** Uses `max_completion_tokens` instead of `max_tokens` in the request payload.
-
-**Rationale:** GPT-5 models require the `max_completion_tokens` field. Legacy `max_tokens` causes request validation failures:
-```json
-{
-  "error": {
-    "message": "Unknown field: max_tokens"
-  }
-}
+```bash
+claw provider activate deepseek --model deepseek/deepseek-chat
 ```
 
-**Implementation:**
-```rust
-let max_tokens_key = if wire_model.starts_with("gpt-5") {
-    "max_completion_tokens"
-} else {
-    "max_tokens"
-};
+Run a static provider check without network calls or file writes:
+
+```bash
+claw provider test deepseek --model deepseek/deepseek-chat
 ```
 
-**Testing:** See `gpt5_uses_max_completion_tokens_not_max_tokens` and `non_gpt5_uses_max_tokens` tests.
+Use `--dry-run` to validate the same provider/model/env-var plan without changing files. Activation writes only the `model` key; credential and base URL values remain environment-managed and are never printed.
 
----
+## Adding a Provider or Model
 
-### Qwen Models (DashScope Routing)
-
-**Affected models:** All models with `qwen` prefix
-
-**Behavior:** Routed to DashScope (`https://dashscope.aliyuncs.com/compatible-mode/v1`) rather than default providers.
-
-**Rationale:** Qwen models are hosted by Alibaba Cloud's DashScope service, not OpenAI or Anthropic.
-
-**Configuration:**
-```rust
-pub const DEFAULT_DASHSCOPE_BASE_URL: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
-```
-
-**Authentication:** Uses `DASHSCOPE_API_KEY` environment variable.
-
-**Note:** Some Qwen models are also reasoning models (see [Reasoning Models](#reasoning-models-tuning-parameter-stripping) above) and receive both treatments.
-
-## Implementation Details
-
-### File Location
-All model-specific logic is in:
-```
-rust/crates/api/src/providers/openai_compat.rs
-```
-
-### Key Functions
-
-| Function | Purpose |
-|----------|---------|
-| `model_rejects_is_error_field()` | Detects models that don't support `is_error` in tool results |
-| `is_reasoning_model()` | Detects reasoning models that need tuning param stripping |
-| `translate_message()` | Converts internal messages to OpenAI format (applies `is_error` logic) |
-| `build_chat_completion_request()` | Constructs full request payload (applies all model-specific logic) |
-
-### Provider Prefix Handling
-
-All model detection functions strip provider prefixes (e.g., `dashscope/kimi-k2.5` → `kimi-k2.5`) before matching:
-
-```rust
-let canonical = model.to_ascii_lowercase()
-    .rsplit('/')
-    .next()
-    .unwrap_or(model);
-```
-
-This ensures consistent detection regardless of whether models are referenced with or without provider prefixes.
-
-## Adding New Models
-
-When adding support for new models:
-
-1. **Check if the model is a reasoning model**
-   - Does it reject temperature/top_p parameters?
-   - Add to `is_reasoning_model()` detection
-
-2. **Check tool result compatibility**
-   - Does it reject the `is_error` field?
-   - Add to `model_rejects_is_error_field()` detection
-
-3. **Check token limit field**
-   - Does it require `max_completion_tokens` instead of `max_tokens`?
-   - Update the `max_tokens_key` logic
-
-4. **Add tests**
-   - Unit test for detection function
-   - Integration test in `build_chat_completion_request`
-
-5. **Update this documentation**
-   - Add the model to the affected lists
-   - Document any special behavior
+1. Add or update a `ProviderPreset` in `presets.rs`.
+2. Ensure the preset has a complete closure: id, display name, API format, auth env, base URL env, default base URL, aliases, and prefixes.
+3. Add model-specific logic only when the provider requires it.
+4. Add or update tests:
+   - `cargo test -p api providers::presets`
+   - `cargo test -p api providers::openai_compat`
+   - `cargo test -p api --test openai_compat_integration`
+5. Update `USAGE.md` and this guide.
 
 ## Testing
 
-### Running Model-Specific Tests
-
 ```bash
-# All OpenAI compatibility tests
-cargo test --package api providers::openai_compat
-
-# Specific test categories
-cargo test --package api model_rejects_is_error_field
-cargo test --package api reasoning_model
-cargo test --package api gpt5
-cargo test --package api qwen
+cd rust
+cargo test -p api providers::presets
+cargo test -p api providers::openai_compat
+cargo test -p api --test openai_compat_integration
+cargo clippy -p api --all-targets -- -D warnings
 ```
 
-### Test Files
-
-- Unit tests: `rust/crates/api/src/providers/openai_compat.rs` (in `mod tests`)
-- Integration tests: `rust/crates/api/tests/openai_compat_integration.rs`
-
-### Verifying Model Detection
-
-To verify a model is detected correctly without making API calls:
-
-```rust
-#[test]
-fn my_new_model_is_detected() {
-    // is_error handling
-    assert!(model_rejects_is_error_field("my-model"));
-    
-    // Reasoning model detection
-    assert!(is_reasoning_model("my-model"));
-    
-    // Provider prefix handling
-    assert!(model_rejects_is_error_field("provider/my-model"));
-}
-```
-
----
-
-*Last updated: 2026-04-16*
-
-For questions or updates, see the implementation in `rust/crates/api/src/providers/openai_compat.rs`.
+*Last updated: 2026-04-26*

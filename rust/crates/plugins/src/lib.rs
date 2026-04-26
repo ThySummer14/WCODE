@@ -2327,64 +2327,94 @@ mod tests {
         fs::write(path, contents).expect("write file");
     }
 
+    fn script_ext() -> &'static str {
+        if cfg!(windows) {
+            "cmd"
+        } else {
+            "sh"
+        }
+    }
+
+    fn echo_script(text: &str) -> String {
+        if cfg!(windows) {
+            format!("@echo off\r\n<nul set /p dummy={text}\r\nexit /b 0\r\n")
+        } else {
+            format!("#!/bin/sh\nprintf '{text}'\n")
+        }
+    }
+
+    fn cat_script() -> &'static str {
+        if cfg!(windows) {
+            "@echo off\r\nmore\r\n"
+        } else {
+            "#!/bin/sh\ncat\n"
+        }
+    }
+
     fn write_loader_plugin(root: &Path) {
+        let ext = script_ext();
         write_file(
-            root.join("hooks").join("pre.sh").as_path(),
-            "#!/bin/sh\nprintf 'pre'\n",
+            root.join("hooks").join(format!("pre.{ext}")).as_path(),
+            &echo_script("pre"),
         );
         write_file(
-            root.join("tools").join("echo-tool.sh").as_path(),
-            "#!/bin/sh\ncat\n",
+            root.join("tools")
+                .join(format!("echo-tool.{ext}"))
+                .as_path(),
+            cat_script(),
         );
         write_file(
-            root.join("commands").join("sync.sh").as_path(),
-            "#!/bin/sh\nprintf 'sync'\n",
+            root.join("commands").join(format!("sync.{ext}")).as_path(),
+            &echo_script("sync"),
         );
         write_file(
             root.join(MANIFEST_FILE_NAME).as_path(),
-            r#"{
+            &format!(
+                r#"{{
   "name": "loader-demo",
   "version": "1.2.3",
   "description": "Manifest loader test plugin",
   "permissions": ["read", "write"],
-  "hooks": {
-    "PreToolUse": ["./hooks/pre.sh"]
-  },
+  "hooks": {{
+    "PreToolUse": ["./hooks/pre.{ext}"]
+  }},
   "tools": [
-    {
+    {{
       "name": "echo_tool",
       "description": "Echoes JSON input",
-      "inputSchema": {
+      "inputSchema": {{
         "type": "object"
-      },
-      "command": "./tools/echo-tool.sh",
+      }},
+      "command": "./tools/echo-tool.{ext}",
       "requiredPermission": "workspace-write"
-    }
+    }}
   ],
   "commands": [
-    {
+    {{
       "name": "sync",
       "description": "Sync command",
-      "command": "./commands/sync.sh"
-    }
+      "command": "./commands/sync.{ext}"
+    }}
   ]
-}"#,
+}}"#
+            ),
         );
     }
 
     fn write_external_plugin(root: &Path, name: &str, version: &str) {
+        let ext = script_ext();
         write_file(
-            root.join("hooks").join("pre.sh").as_path(),
-            "#!/bin/sh\nprintf 'pre'\n",
+            root.join("hooks").join(format!("pre.{ext}")).as_path(),
+            &echo_script("pre"),
         );
         write_file(
-            root.join("hooks").join("post.sh").as_path(),
-            "#!/bin/sh\nprintf 'post'\n",
+            root.join("hooks").join(format!("post.{ext}")).as_path(),
+            &echo_script("post"),
         );
         write_file(
             root.join(MANIFEST_RELATIVE_PATH).as_path(),
             format!(
-                "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"description\": \"test plugin\",\n  \"hooks\": {{\n    \"PreToolUse\": [\"./hooks/pre.sh\"],\n    \"PostToolUse\": [\"./hooks/post.sh\"]\n  }}\n}}"
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"description\": \"test plugin\",\n  \"hooks\": {{\n    \"PreToolUse\": [\"./hooks/pre.{ext}\"],\n    \"PostToolUse\": [\"./hooks/post.{ext}\"]\n  }}\n}}"
             )
             .as_str(),
         );
@@ -2426,18 +2456,29 @@ mod tests {
 
     fn write_lifecycle_plugin(root: &Path, name: &str, version: &str) -> PathBuf {
         let log_path = root.join("lifecycle.log");
+        let ext = script_ext();
         write_file(
-            root.join("lifecycle").join("init.sh").as_path(),
-            "#!/bin/sh\nprintf 'init\\n' >> lifecycle.log\n",
+            root.join("lifecycle").join(format!("init.{ext}")).as_path(),
+            if cfg!(windows) {
+                "@echo off\r\n>> lifecycle.log echo init\r\n"
+            } else {
+                "#!/bin/sh\nprintf 'init\\n' >> lifecycle.log\n"
+            },
         );
         write_file(
-            root.join("lifecycle").join("shutdown.sh").as_path(),
-            "#!/bin/sh\nprintf 'shutdown\\n' >> lifecycle.log\n",
+            root.join("lifecycle")
+                .join(format!("shutdown.{ext}"))
+                .as_path(),
+            if cfg!(windows) {
+                "@echo off\r\n>> lifecycle.log echo shutdown\r\n"
+            } else {
+                "#!/bin/sh\nprintf 'shutdown\\n' >> lifecycle.log\n"
+            },
         );
         write_file(
             root.join(MANIFEST_RELATIVE_PATH).as_path(),
             format!(
-                "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"description\": \"lifecycle plugin\",\n  \"lifecycle\": {{\n    \"Init\": [\"./lifecycle/init.sh\"],\n    \"Shutdown\": [\"./lifecycle/shutdown.sh\"]\n  }}\n}}"
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"description\": \"lifecycle plugin\",\n  \"lifecycle\": {{\n    \"Init\": [\"./lifecycle/init.{ext}\"],\n    \"Shutdown\": [\"./lifecycle/shutdown.{ext}\"]\n  }}\n}}"
             )
             .as_str(),
         );
@@ -2449,10 +2490,15 @@ mod tests {
     }
 
     fn write_tool_plugin_with_name(root: &Path, name: &str, version: &str, tool_name: &str) {
-        let script_path = root.join("tools").join("echo-json.sh");
+        let ext = script_ext();
+        let script_path = root.join("tools").join(format!("echo-json.{ext}"));
         write_file(
             &script_path,
-            "#!/bin/sh\nINPUT=$(cat)\nprintf '{\"plugin\":\"%s\",\"tool\":\"%s\",\"input\":%s}\\n' \"$CLAWD_PLUGIN_ID\" \"$CLAWD_TOOL_NAME\" \"$INPUT\"\n",
+            if cfg!(windows) {
+                "@echo off\r\nset /p INPUT=\r\necho {\"plugin\":\"%CLAWD_PLUGIN_ID%\",\"tool\":\"%CLAWD_TOOL_NAME%\",\"input\":%INPUT%}\r\n"
+            } else {
+                "#!/bin/sh\nINPUT=$(cat)\nprintf '{\"plugin\":\"%s\",\"tool\":\"%s\",\"input\":%s}\\n' \"$CLAWD_PLUGIN_ID\" \"$CLAWD_TOOL_NAME\" \"$INPUT\"\n"
+            },
         );
         #[cfg(unix)]
         {
@@ -2465,7 +2511,7 @@ mod tests {
         write_file(
             root.join(MANIFEST_RELATIVE_PATH).as_path(),
             format!(
-                "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"description\": \"tool plugin\",\n  \"tools\": [\n    {{\n      \"name\": \"{tool_name}\",\n      \"description\": \"Echo JSON input\",\n      \"inputSchema\": {{\"type\": \"object\", \"properties\": {{\"message\": {{\"type\": \"string\"}}}}, \"required\": [\"message\"], \"additionalProperties\": false}},\n      \"command\": \"./tools/echo-json.sh\",\n      \"requiredPermission\": \"workspace-write\"\n    }}\n  ]\n}}"
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"description\": \"tool plugin\",\n  \"tools\": [\n    {{\n      \"name\": \"{tool_name}\",\n      \"description\": \"Echo JSON input\",\n      \"inputSchema\": {{\"type\": \"object\", \"properties\": {{\"message\": {{\"type\": \"string\"}}}}, \"required\": [\"message\"], \"additionalProperties\": false}},\n      \"command\": \"./tools/echo-json.{ext}\",\n      \"requiredPermission\": \"workspace-write\"\n    }}\n  ]\n}}"
             )
             .as_str(),
         );
@@ -2533,7 +2579,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["read", "write"]
         );
-        assert_eq!(manifest.hooks.pre_tool_use, vec!["./hooks/pre.sh"]);
+        assert_eq!(
+            manifest.hooks.pre_tool_use,
+            vec![format!("./hooks/pre.{}", script_ext())]
+        );
         assert_eq!(manifest.tools.len(), 1);
         assert_eq!(manifest.tools[0].name, "echo_tool");
         assert_eq!(
@@ -2911,7 +2960,7 @@ mod tests {
 
         let hooks = manager.aggregated_hooks().expect("hooks should aggregate");
         assert_eq!(hooks.pre_tool_use.len(), 1);
-        assert!(hooks.pre_tool_use[0].contains("pre.sh"));
+        assert!(hooks.pre_tool_use[0].contains(&format!("pre.{}", script_ext())));
 
         manager
             .disable("demo@external")
@@ -3417,7 +3466,7 @@ mod tests {
         registry.shutdown().expect("shutdown should succeed");
 
         let log = fs::read_to_string(&log_path).expect("lifecycle log should exist");
-        assert_eq!(log, "init\nshutdown\n");
+        assert_eq!(log.replace("\r\n", "\n"), "init\nshutdown\n");
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
@@ -3614,7 +3663,7 @@ mod tests {
                                 if registry.initialize().is_ok() && registry.shutdown().is_ok() {
                                     // Verify lifecycle.log exists and has expected content
                                     if let Ok(log) = fs::read_to_string(&log_path) {
-                                        if log == "init\nshutdown\n" {
+                                        if log.replace("\r\n", "\n") == "init\nshutdown\n" {
                                             success_count.fetch_add(1, AtomicOrdering::Relaxed);
                                         }
                                     }

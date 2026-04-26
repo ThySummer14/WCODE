@@ -13,6 +13,34 @@ use tokio::task::JoinHandle;
 pub const SCENARIO_PREFIX: &str = "PARITY_SCENARIO:";
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
 
+#[cfg(windows)]
+const BASH_STDOUT_COMMAND: &str = "echo alpha from bash";
+#[cfg(not(windows))]
+const BASH_STDOUT_COMMAND: &str = "printf 'alpha from bash'";
+#[cfg(windows)]
+const BASH_STDOUT_TOOL_JSON: &str = r#"{"command":"echo alpha from bash","timeout":1000}"#;
+#[cfg(not(windows))]
+const BASH_STDOUT_TOOL_JSON: &str = r#"{"command":"printf 'alpha from bash'","timeout":1000}"#;
+
+#[cfg(windows)]
+const BASH_APPROVED_COMMAND: &str = "echo approved via prompt";
+#[cfg(not(windows))]
+const BASH_APPROVED_COMMAND: &str = "printf 'approved via prompt'";
+#[cfg(windows)]
+const BASH_APPROVED_TOOL_JSON: &str = r#"{"command":"echo approved via prompt","timeout":1000}"#;
+#[cfg(not(windows))]
+const BASH_APPROVED_TOOL_JSON: &str =
+    r#"{"command":"printf 'approved via prompt'","timeout":1000}"#;
+
+#[cfg(windows)]
+const BASH_DENIED_COMMAND: &str = "echo should not run";
+#[cfg(not(windows))]
+const BASH_DENIED_COMMAND: &str = "printf 'should not run'";
+#[cfg(windows)]
+const BASH_DENIED_TOOL_JSON: &str = r#"{"command":"echo should not run","timeout":1000}"#;
+#[cfg(not(windows))]
+const BASH_DENIED_TOOL_JSON: &str = r#"{"command":"printf 'should not run'","timeout":1000}"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedRequest {
     pub method: String,
@@ -414,11 +442,7 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
                 "bash completed: {}",
                 extract_bash_stdout(&tool_output)
             )),
-            None => tool_use_sse(
-                "toolu_bash_stdout",
-                "bash",
-                &[r#"{"command":"printf 'alpha from bash'","timeout":1000}"#],
-            ),
+            None => tool_use_sse("toolu_bash_stdout", "bash", &[BASH_STDOUT_TOOL_JSON]),
         },
         Scenario::BashPermissionPromptApproved => match latest_tool_result(request) {
             Some((tool_output, is_error)) => {
@@ -434,18 +458,14 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
             None => tool_use_sse(
                 "toolu_bash_prompt_allow",
                 "bash",
-                &[r#"{"command":"printf 'approved via prompt'","timeout":1000}"#],
+                &[BASH_APPROVED_TOOL_JSON],
             ),
         },
         Scenario::BashPermissionPromptDenied => match latest_tool_result(request) {
             Some((tool_output, _)) => {
                 final_text_sse(&format!("bash denied as expected: {tool_output}"))
             }
-            None => tool_use_sse(
-                "toolu_bash_prompt_deny",
-                "bash",
-                &[r#"{"command":"printf 'should not run'","timeout":1000}"#],
-            ),
+            None => tool_use_sse("toolu_bash_prompt_deny", "bash", &[BASH_DENIED_TOOL_JSON]),
         },
         Scenario::PluginToolRoundtrip => match latest_tool_result(request) {
             Some((tool_output, _)) => final_text_sse(&format!(
@@ -568,7 +588,7 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
                 "msg_bash_stdout_tool",
                 "toolu_bash_stdout",
                 "bash",
-                json!({"command": "printf 'alpha from bash'", "timeout": 1000}),
+                json!({"command": BASH_STDOUT_COMMAND, "timeout": 1000}),
             ),
         },
         Scenario::BashPermissionPromptApproved => match latest_tool_result(request) {
@@ -592,7 +612,7 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
                 "msg_bash_prompt_allow_tool",
                 "toolu_bash_prompt_allow",
                 "bash",
-                json!({"command": "printf 'approved via prompt'", "timeout": 1000}),
+                json!({"command": BASH_APPROVED_COMMAND, "timeout": 1000}),
             ),
         },
         Scenario::BashPermissionPromptDenied => match latest_tool_result(request) {
@@ -604,7 +624,7 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
                 "msg_bash_prompt_deny_tool",
                 "toolu_bash_prompt_deny",
                 "bash",
-                json!({"command": "printf 'should not run'", "timeout": 1000}),
+                json!({"command": BASH_DENIED_COMMAND, "timeout": 1000}),
             ),
         },
         Scenario::PluginToolRoundtrip => match latest_tool_result(request) {

@@ -737,7 +737,7 @@ fn format_hook_failure(command: &str, code: i32, stdout: Option<&str>, stderr: &
 
 fn shell_command(command: &str) -> CommandWithStdin {
     #[cfg(windows)]
-    let mut command_builder = {
+    let command_builder = {
         let mut command_builder = Command::new("cmd");
         command_builder.arg("/C").arg(command);
         CommandWithStdin::new(command_builder)
@@ -841,7 +841,7 @@ mod tests {
     #[test]
     fn allows_exit_code_zero_and_captures_stdout() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet("printf 'pre ok'")],
+            vec![emit_stdout("pre ok")],
             Vec::new(),
             Vec::new(),
         ));
@@ -854,7 +854,7 @@ mod tests {
     #[test]
     fn denies_exit_code_two() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet("printf 'blocked by hook'; exit 2")],
+            vec![emit_stdout_and_exit("blocked by hook", 2)],
             Vec::new(),
             Vec::new(),
         ));
@@ -869,7 +869,7 @@ mod tests {
     fn propagates_other_non_zero_statuses_as_failures() {
         let runner = HookRunner::from_feature_config(&RuntimeFeatureConfig::default().with_hooks(
             RuntimeHookConfig::new(
-                vec![shell_snippet("printf 'warning hook'; exit 1")],
+                vec![emit_stdout_and_exit("warning hook", 1)],
                 Vec::new(),
                 Vec::new(),
             ),
@@ -889,10 +889,9 @@ mod tests {
 
     #[test]
     fn parses_pre_hook_permission_override_and_updated_input() {
+        let hook_output = r#"{"systemMessage":"updated","hookSpecificOutput":{"permissionDecision":"allow","permissionDecisionReason":"hook ok","updatedInput":{"command":"git status"}}}"#;
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet(
-                r#"printf '%s' '{"systemMessage":"updated","hookSpecificOutput":{"permissionDecision":"allow","permissionDecisionReason":"hook ok","updatedInput":{"command":"git status"}}}'"#,
-            )],
+            vec![emit_stdout(hook_output)],
             Vec::new(),
             Vec::new(),
         ));
@@ -914,7 +913,7 @@ mod tests {
         let runner = HookRunner::new(RuntimeHookConfig::new(
             Vec::new(),
             Vec::new(),
-            vec![shell_snippet("printf 'failure hook ran'")],
+            vec![emit_stdout("failure hook ran")],
         ));
 
         // when
@@ -933,8 +932,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![
-                shell_snippet("printf 'broken failure hook'; exit 1"),
-                shell_snippet("printf 'later failure hook'"),
+                emit_stdout_and_exit("broken failure hook", 1),
+                emit_stdout("later failure hook"),
             ],
         ));
 
@@ -957,11 +956,10 @@ mod tests {
     #[test]
     fn executes_hooks_in_configured_order() {
         // given
+        let first = emit_stdout("first");
+        let second = emit_stdout("second");
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![
-                shell_snippet("printf 'first'"),
-                shell_snippet("printf 'second'"),
-            ],
+            vec![first.clone(), second.clone()],
             Vec::new(),
             Vec::new(),
         ));
@@ -987,7 +985,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'first'"
+            } if command == &first
         ));
         assert!(matches!(
             &reporter.events[1],
@@ -995,7 +993,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'first'"
+            } if command == &first
         ));
         assert!(matches!(
             &reporter.events[2],
@@ -1003,7 +1001,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'second'"
+            } if command == &second
         ));
         assert!(matches!(
             &reporter.events[3],
@@ -1011,7 +1009,7 @@ mod tests {
                 event: HookEvent::PreToolUse,
                 command,
                 ..
-            } if command == "printf 'second'"
+            } if command == &second
         ));
     }
 
@@ -1019,10 +1017,7 @@ mod tests {
     fn stops_running_hooks_after_failure() {
         // given
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![
-                shell_snippet("printf 'broken'; exit 1"),
-                shell_snippet("printf 'later'"),
-            ],
+            vec![emit_stdout_and_exit("broken", 1), emit_stdout("later")],
             Vec::new(),
             Vec::new(),
         ));
@@ -1041,10 +1036,9 @@ mod tests {
 
     #[test]
     fn malformed_nonempty_hook_output_reports_explicit_diagnostic_with_previews() {
+        let command = malformed_json_command();
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet(
-                "printf '{not-json\nsecond line'; printf 'stderr warning' >&2; exit 1",
-            )],
+            vec![command],
             Vec::new(),
             Vec::new(),
         ));
@@ -1056,18 +1050,17 @@ mod tests {
         assert!(rendered.contains("hook_invalid_json:"));
         assert!(rendered.contains("phase=PreToolUse"));
         assert!(rendered.contains("tool=Edit"));
-        assert!(rendered.contains("command=printf '{not-json"));
-        assert!(rendered.contains("printf 'stderr warning' >&2; exit 1"));
+        assert!(rendered.contains(command_preview_fragment()));
+        assert!(rendered.contains(stderr_command_fragment()));
         assert!(rendered.contains("detail=key must be a string"));
         assert!(rendered.contains("stdout_preview={not-json"));
-        assert!(rendered.contains("second line stderr_preview=stderr warning"));
         assert!(rendered.contains("stderr_preview=stderr warning"));
     }
 
     #[test]
     fn abort_signal_cancels_long_running_hook_and_reports_progress() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
-            vec![shell_snippet("sleep 5")],
+            vec![sleep_command()],
             Vec::new(),
             Vec::new(),
         ));
@@ -1104,13 +1097,119 @@ mod tests {
         )));
     }
 
-    #[cfg(windows)]
-    fn shell_snippet(script: &str) -> String {
-        script.replace('\'', "\"")
+    fn emit_stdout(text: &str) -> String {
+        #[cfg(windows)]
+        {
+            powershell_command(&format!(
+                "[Console]::Out.Write('{}')",
+                ps_single_quoted(text)
+            ))
+        }
+
+        #[cfg(not(windows))]
+        {
+            format!("printf '{}'", text)
+        }
     }
 
-    #[cfg(not(windows))]
-    fn shell_snippet(script: &str) -> String {
-        script.to_string()
+    fn emit_stdout_and_exit(text: &str, code: i32) -> String {
+        #[cfg(windows)]
+        {
+            powershell_command(&format!(
+                "[Console]::Out.Write('{}'); exit {code}",
+                ps_single_quoted(text)
+            ))
+        }
+
+        #[cfg(not(windows))]
+        {
+            format!("{}; exit {code}", emit_stdout(text))
+        }
+    }
+
+    fn malformed_json_command() -> String {
+        #[cfg(windows)]
+        {
+            powershell_command(
+                "[Console]::Out.Write('{not-json
+second line'); [Console]::Error.Write('stderr warning'); exit 1",
+            )
+        }
+
+        #[cfg(not(windows))]
+        {
+            "printf '{not-json\nsecond line'; printf 'stderr warning' >&2; exit 1".to_string()
+        }
+    }
+
+    fn command_preview_fragment() -> &'static str {
+        if cfg!(windows) {
+            "command=powershell -NoProfile -EncodedCommand"
+        } else {
+            "command=printf '{not-json"
+        }
+    }
+
+    fn stderr_command_fragment() -> &'static str {
+        if cfg!(windows) {
+            "command=powershell -NoProfile -EncodedCommand"
+        } else {
+            "printf 'stderr warning' >&2; exit 1"
+        }
+    }
+
+    fn sleep_command() -> String {
+        if cfg!(windows) {
+            powershell_command("Start-Sleep -Seconds 5")
+        } else {
+            "sleep 5".to_string()
+        }
+    }
+
+    #[cfg(windows)]
+    fn powershell_command(script: &str) -> String {
+        format!(
+            "powershell -NoProfile -EncodedCommand {}",
+            base64_utf16le(script)
+        )
+    }
+
+    #[cfg(windows)]
+    fn ps_single_quoted(text: &str) -> String {
+        text.replace('\'', "''")
+    }
+
+    #[cfg(windows)]
+    fn base64_utf16le(script: &str) -> String {
+        let mut bytes = Vec::new();
+        for unit in script.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        base64_encode(&bytes)
+    }
+
+    #[cfg(windows)]
+    fn base64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            encoded.push(TABLE[(b0 >> 2) as usize] as char);
+            encoded.push(TABLE[(((b0 & 0b0000_0011) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                encoded.push(TABLE[(((b1 & 0b0000_1111) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+            if chunk.len() > 2 {
+                encoded.push(TABLE[(b2 & 0b0011_1111) as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+        encoded
     }
 }

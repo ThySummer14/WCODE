@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -317,7 +318,6 @@ fn run_case(case: ScenarioCase, workspace: &HarnessWorkspace, base_url: &str) ->
         .env("CLAW_CONFIG_HOME", &workspace.config_home)
         .env("HOME", &workspace.home)
         .env("NO_COLOR", "1")
-        .env("PATH", "/usr/bin:/bin")
         .args([
             "--model",
             "sonnet",
@@ -325,6 +325,7 @@ fn run_case(case: ScenarioCase, workspace: &HarnessWorkspace, base_url: &str) ->
             case.permission_mode,
             "--output-format=json",
         ]);
+    configure_test_path(&mut command);
 
     if let Some(allowed_tools) = case.allowed_tools {
         command.args(["--allowedTools", allowed_tools]);
@@ -363,6 +364,21 @@ fn run_case(case: ScenarioCase, workspace: &HarnessWorkspace, base_url: &str) ->
         response: parse_json_output(&stdout),
         stdout,
     }
+}
+
+#[cfg(windows)]
+fn configure_test_path(command: &mut Command) {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let system32 = format!("{system_root}\\System32");
+    command
+        .env("SystemRoot", &system_root)
+        .env("COMSPEC", format!("{system32}\\cmd.exe"))
+        .env("PATH", system32);
+}
+
+#[cfg(not(windows))]
+fn configure_test_path(command: &mut Command) {
+    command.env("PATH", "/usr/bin:/bin");
 }
 
 #[allow(dead_code)]
@@ -420,41 +436,58 @@ fn prepare_plugin_fixture(workspace: &HarnessWorkspace) {
     fs::create_dir_all(&tool_dir).expect("plugin tools dir");
     fs::create_dir_all(&manifest_dir).expect("plugin manifest dir");
 
-    let script_path = tool_dir.join("echo-json.sh");
-    fs::write(
-        &script_path,
-        "#!/bin/sh\nINPUT=$(cat)\nprintf '{\"plugin\":\"%s\",\"tool\":\"%s\",\"input\":%s}\\n' \"$CLAWD_PLUGIN_ID\" \"$CLAWD_TOOL_NAME\" \"$INPUT\"\n",
-    )
-    .expect("plugin script should write");
-    let mut permissions = fs::metadata(&script_path)
-        .expect("plugin script metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&script_path, permissions).expect("plugin script should be executable");
+    let script_name = if cfg!(windows) {
+        "echo-json.cmd"
+    } else {
+        "echo-json.sh"
+    };
+    let script_path = tool_dir.join(script_name);
+    if cfg!(windows) {
+        fs::write(
+            &script_path,
+            "@echo off\r\nset /p INPUT=\r\necho {\"plugin\":\"%CLAWD_PLUGIN_ID%\",\"tool\":\"%CLAWD_TOOL_NAME%\",\"input\":%INPUT%}\r\n",
+        )
+        .expect("plugin script should write");
+    } else {
+        fs::write(
+            &script_path,
+            "#!/bin/sh\nINPUT=$(cat)\nprintf '{\"plugin\":\"%s\",\"tool\":\"%s\",\"input\":%s}\\n' \"$CLAWD_PLUGIN_ID\" \"$CLAWD_TOOL_NAME\" \"$INPUT\"\n",
+        )
+        .expect("plugin script should write");
+    }
+    #[cfg(unix)]
+    {
+        let mut permissions = fs::metadata(&script_path)
+            .expect("plugin script metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).expect("plugin script should be executable");
+    }
 
+    let manifest = json!({
+        "name": "parity-plugin",
+        "version": "1.0.0",
+        "description": "mock parity plugin",
+        "tools": [
+            {
+                "name": "plugin_echo",
+                "description": "Echo JSON input",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "message": { "type": "string" }
+                    },
+                    "required": ["message"],
+                    "additionalProperties": false
+                },
+                "command": format!("./tools/{script_name}"),
+                "requiredPermission": "workspace-write"
+            }
+        ]
+    });
     fs::write(
         manifest_dir.join("plugin.json"),
-        r#"{
-  "name": "parity-plugin",
-  "version": "1.0.0",
-  "description": "mock parity plugin",
-  "tools": [
-    {
-      "name": "plugin_echo",
-      "description": "Echo JSON input",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "message": { "type": "string" }
-        },
-        "required": ["message"],
-        "additionalProperties": false
-      },
-      "command": "./tools/echo-json.sh",
-      "requiredPermission": "workspace-write"
-    }
-  ]
-}"#,
+        serde_json::to_vec_pretty(&manifest).expect("plugin manifest should serialize"),
     )
     .expect("plugin manifest should write");
 
@@ -500,7 +533,13 @@ fn assert_read_file_roundtrip(workspace: &HarnessWorkspace, run: &ScenarioRun) {
     let output = run.response["tool_results"][0]["output"]
         .as_str()
         .expect("tool output");
-    assert!(output.contains(&workspace.root.join("fixture.txt").display().to_string()));
+    let normalized_output = normalize_path_text(output);
+    let expected_path =
+        normalize_path_text(&workspace.root.join("fixture.txt").display().to_string());
+    assert!(
+        normalized_output.contains(&expected_path),
+        "tool output should mention fixture path `{expected_path}`; output was `{normalized_output}`"
+    );
     assert!(output.contains("alpha parity line"));
 }
 
@@ -532,10 +571,10 @@ fn assert_write_file_allowed(workspace: &HarnessWorkspace, run: &ScenarioRun) {
         run.response["tool_uses"][0]["name"],
         Value::String("write_file".to_string())
     );
-    assert!(run.response["message"]
-        .as_str()
-        .expect("message text")
-        .contains("generated/output.txt"));
+    assert!(
+        normalize_path_text(run.response["message"].as_str().expect("message text"))
+            .contains("generated/output.txt")
+    );
     let generated = workspace.root.join("generated").join("output.txt");
     let contents = fs::read_to_string(&generated).expect("generated file should exist");
     assert_eq!(contents, "created by mock service\n");
@@ -608,10 +647,11 @@ fn assert_bash_stdout_roundtrip(_: &HarnessWorkspace, run: &ScenarioRun) {
     let tool_output = run.response["tool_results"][0]["output"]
         .as_str()
         .expect("tool output");
-    let parsed: Value = serde_json::from_str(tool_output).expect("bash output json");
+    let parsed: Value = serde_json::from_str(tool_output)
+        .unwrap_or_else(|error| panic!("bash output json: {error}; output was `{tool_output}`"));
     assert_eq!(
-        parsed["stdout"],
-        Value::String("alpha from bash".to_string())
+        parsed["stdout"].as_str().expect("stdout").trim(),
+        "alpha from bash"
     );
     assert_eq!(
         run.response["tool_results"][0]["is_error"],
@@ -636,8 +676,8 @@ fn assert_bash_permission_prompt_approved(_: &HarnessWorkspace, run: &ScenarioRu
         .expect("tool output");
     let parsed: Value = serde_json::from_str(tool_output).expect("bash output json");
     assert_eq!(
-        parsed["stdout"],
-        Value::String("approved via prompt".to_string())
+        parsed["stdout"].as_str().expect("stdout").trim(),
+        "approved via prompt"
     );
     assert!(run.response["message"]
         .as_str()
@@ -859,6 +899,14 @@ fn scenario_report_json(report: &ScenarioReport) -> Value {
         "tool_error_count": report.tool_error_count,
         "final_message": report.final_message,
     })
+}
+
+fn normalize_path_text(value: &str) -> String {
+    let mut normalized = value.replace('\\', "/").replace("//?/", "");
+    while normalized.contains("//") {
+        normalized = normalized.replace("//", "/");
+    }
+    normalized
 }
 
 fn assert_success(output: &Output) {

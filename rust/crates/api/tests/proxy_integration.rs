@@ -42,8 +42,11 @@ fn proxy_config_from_env_reads_uppercase_proxy_vars() {
     let _http = EnvVarGuard::set("HTTP_PROXY", Some("http://proxy.corp:3128"));
     let _https = EnvVarGuard::set("HTTPS_PROXY", Some("http://secure.corp:3129"));
     let _no = EnvVarGuard::set("NO_PROXY", Some("localhost,127.0.0.1"));
+    #[cfg(not(windows))]
     let _http_lower = EnvVarGuard::set("http_proxy", None);
+    #[cfg(not(windows))]
     let _https_lower = EnvVarGuard::set("https_proxy", None);
+    #[cfg(not(windows))]
     let _no_lower = EnvVarGuard::set("no_proxy", None);
 
     // when
@@ -130,8 +133,11 @@ fn build_client_with_env_proxy_config_succeeds() {
     let _http = EnvVarGuard::set("HTTP_PROXY", Some("http://proxy.corp:3128"));
     let _https = EnvVarGuard::set("HTTPS_PROXY", Some("http://secure.corp:3129"));
     let _no = EnvVarGuard::set("NO_PROXY", Some("localhost"));
+    #[cfg(not(windows))]
     let _http_lower = EnvVarGuard::set("http_proxy", None);
+    #[cfg(not(windows))]
     let _https_lower = EnvVarGuard::set("https_proxy", None);
+    #[cfg(not(windows))]
     let _no_lower = EnvVarGuard::set("no_proxy", None);
     let config = ProxyConfig::from_env();
 
@@ -154,6 +160,7 @@ fn build_client_with_proxy_url_config_succeeds() {
     assert!(result.is_ok());
 }
 
+#[cfg(not(windows))]
 #[test]
 fn proxy_config_from_env_prefers_uppercase_over_lowercase() {
     // given
@@ -170,4 +177,25 @@ fn proxy_config_from_env_prefers_uppercase_over_lowercase() {
 
     // then
     assert_eq!(config.http_proxy.as_deref(), Some("http://upper.corp:3128"));
+}
+
+#[cfg(windows)]
+#[test]
+fn proxy_config_from_env_reads_proxy_vars_on_windows_case_insensitive_env() {
+    // given
+    let _lock = env_lock();
+    let _http = EnvVarGuard::set("HTTP_PROXY", Some("http://proxy.corp:3128"));
+    let _https = EnvVarGuard::set("HTTPS_PROXY", Some("http://secure.corp:3129"));
+    let _no = EnvVarGuard::set("NO_PROXY", Some("localhost"));
+
+    // when
+    let config = ProxyConfig::from_env();
+
+    // then
+    assert_eq!(config.http_proxy.as_deref(), Some("http://proxy.corp:3128"));
+    assert_eq!(
+        config.https_proxy.as_deref(),
+        Some("http://secure.corp:3129")
+    );
+    assert_eq!(config.no_proxy.as_deref(), Some("localhost"));
 }

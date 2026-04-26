@@ -186,6 +186,99 @@ fn config_command_loads_defaults_from_standard_config_locations() {
 }
 
 #[test]
+fn provider_activate_writes_local_settings_model() {
+    // given
+    let temp_dir = unique_temp_dir("provider-activate");
+    let config_home = temp_dir.join("home").join(".claw");
+    fs::create_dir_all(&temp_dir).expect("temp dir should exist");
+    fs::create_dir_all(&config_home).expect("config home should exist");
+
+    // when
+    let output = command_in(&temp_dir)
+        .env("CLAW_CONFIG_HOME", &config_home)
+        .env(
+            "DEEPSEEK_API_KEY",
+            "dummy-secret-value-that-must-not-render",
+        )
+        .args([
+            "provider",
+            "activate",
+            "deepseek",
+            "--model",
+            "deepseek/deepseek-chat",
+        ])
+        .output()
+        .expect("provider activation should launch");
+
+    // then
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    assert!(stdout.contains("Provider Activation"));
+    assert!(stdout.contains("Mode             write"));
+    assert!(stdout.contains("Applied writes   model = \"deepseek/deepseek-chat\""));
+    assert!(!stdout.contains("dummy-secret-value-that-must-not-render"));
+
+    let settings_path = temp_dir.join(".claw").join("settings.local.json");
+    let settings: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&settings_path).expect("settings file should read"),
+    )
+    .expect("settings file should contain valid json");
+    assert_eq!(
+        settings.get("model").and_then(serde_json::Value::as_str),
+        Some("deepseek/deepseek-chat")
+    );
+
+    let config_output = command_in(&temp_dir)
+        .env("CLAW_CONFIG_HOME", &config_home)
+        .args(["config", "model"])
+        .output()
+        .expect("config command should launch");
+    assert_success(&config_output);
+    let config_stdout = String::from_utf8(config_output.stdout).expect("stdout should be utf8");
+    assert!(config_stdout.contains("deepseek/deepseek-chat"));
+
+    fs::remove_dir_all(temp_dir).expect("cleanup temp dir");
+}
+
+#[test]
+fn provider_test_reports_static_readiness_without_writes_or_secret_values() {
+    // given
+    let temp_dir = unique_temp_dir("provider-test");
+    let config_home = temp_dir.join("home").join(".claw");
+    fs::create_dir_all(&temp_dir).expect("temp dir should exist");
+    fs::create_dir_all(&config_home).expect("config home should exist");
+
+    // when
+    let output = command_in(&temp_dir)
+        .env("CLAW_CONFIG_HOME", &config_home)
+        .env(
+            "DEEPSEEK_API_KEY",
+            "dummy-secret-value-that-must-not-render",
+        )
+        .args([
+            "provider",
+            "test",
+            "deepseek",
+            "--model",
+            "deepseek/deepseek-chat",
+        ])
+        .output()
+        .expect("provider test should launch");
+
+    // then
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    assert!(stdout.contains("Provider Test"));
+    assert!(stdout.contains("Result           ready"));
+    assert!(stdout.contains("Network          not attempted"));
+    assert!(stdout.contains("DEEPSEEK_API_KEY (present)"));
+    assert!(!stdout.contains("dummy-secret-value-that-must-not-render"));
+    assert!(!temp_dir.join(".claw").join("settings.local.json").exists());
+
+    fs::remove_dir_all(temp_dir).expect("cleanup temp dir");
+}
+
+#[test]
 fn doctor_command_runs_as_a_local_shell_entrypoint() {
     // given
     let temp_dir = unique_temp_dir("doctor-entrypoint");

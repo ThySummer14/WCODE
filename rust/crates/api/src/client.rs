@@ -28,19 +28,13 @@ impl ProviderClient {
                 Some(auth) => AnthropicClient::from_auth(auth),
                 None => AnthropicClient::from_env()?,
             })),
-            ProviderKind::Xai => Ok(Self::Xai(OpenAiCompatClient::from_env(
-                OpenAiCompatConfig::xai(),
-            )?)),
+            ProviderKind::Xai => {
+                let config = providers::presets::openai_compat_config_for_model(&resolved_model)
+                    .unwrap_or_else(OpenAiCompatConfig::xai);
+                Ok(Self::Xai(OpenAiCompatClient::from_env(config)?))
+            }
             ProviderKind::OpenAi => {
-                // DashScope models (qwen-*) also return ProviderKind::OpenAi because they
-                // speak the OpenAI wire format, but they need the DashScope config which
-                // reads DASHSCOPE_API_KEY and points at dashscope.aliyuncs.com.
-                let config = match providers::metadata_for_model(&resolved_model) {
-                    Some(meta) if meta.auth_env == "DASHSCOPE_API_KEY" => {
-                        OpenAiCompatConfig::dashscope()
-                    }
-                    _ => OpenAiCompatConfig::openai(),
-                };
+                let config = openai_compat_config_for_model(&resolved_model);
                 Ok(Self::OpenAi(OpenAiCompatClient::from_env(config)?))
             }
         }
@@ -142,6 +136,11 @@ pub fn read_xai_base_url() -> String {
     openai_compat::read_base_url(OpenAiCompatConfig::xai())
 }
 
+fn openai_compat_config_for_model(model: &str) -> OpenAiCompatConfig {
+    providers::presets::openai_compat_config_for_model(model)
+        .unwrap_or_else(OpenAiCompatConfig::openai)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, OnceLock};
@@ -173,6 +172,18 @@ mod tests {
             detect_provider_kind("claude-sonnet-4-6"),
             ProviderKind::Anthropic
         );
+    }
+
+    #[test]
+    fn responses_prefix_uses_openai_responses_config() {
+        let config = super::openai_compat_config_for_model("responses/gpt-5.5");
+
+        assert!(
+            config.force_responses_api,
+            "responses/ prefix should force the OpenAI Responses API transport"
+        );
+        assert_eq!(config.api_key_env, "OPENAI_API_KEY");
+        assert_eq!(config.base_url_env, "OPENAI_BASE_URL");
     }
 
     /// Snapshot-restore guard for a single environment variable. Mirrors
@@ -212,6 +223,7 @@ mod tests {
         // points at dashscope.aliyuncs.com.
         let _lock = env_lock();
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", Some("test-dashscope-key"));
+        let _dashscope_base_url = EnvVarGuard::set("DASHSCOPE_BASE_URL", None);
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
 
         let client = ProviderClient::from_model("qwen-plus");
@@ -233,6 +245,89 @@ mod tests {
                 );
             }
             other => panic!("Expected ProviderClient::OpenAi for qwen-plus, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deepseek_model_uses_deepseek_config_not_openai() {
+        let _lock = env_lock();
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", Some("test-deepseek-key"));
+        let _deepseek_base_url = EnvVarGuard::set("DEEPSEEK_BASE_URL", None);
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+
+        let client = ProviderClient::from_model("deepseek-v4-pro");
+
+        assert!(
+            client.is_ok(),
+            "deepseek-v4-pro with DEEPSEEK_API_KEY set should build successfully, got: {:?}",
+            client.err()
+        );
+
+        match client.unwrap() {
+            ProviderClient::OpenAi(openai_client) => {
+                assert_eq!(
+                    openai_client.base_url(),
+                    "https://api.deepseek.com",
+                    "deepseek-v4-pro should route to the DeepSeek base URL"
+                );
+            }
+            other => panic!("Expected ProviderClient::OpenAi for deepseek-v4-pro, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn minimax_model_uses_minimax_config_not_openai() {
+        let _lock = env_lock();
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", Some("test-minimax-key"));
+        let _minimax_base_url = EnvVarGuard::set("MINIMAX_BASE_URL", None);
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+
+        let client = ProviderClient::from_model("MiniMax-M2.7");
+
+        assert!(
+            client.is_ok(),
+            "MiniMax-M2.7 with MINIMAX_API_KEY set should build successfully, got: {:?}",
+            client.err()
+        );
+
+        match client.unwrap() {
+            ProviderClient::OpenAi(openai_client) => {
+                assert_eq!(
+                    openai_client.base_url(),
+                    "https://api.minimaxi.com/v1",
+                    "MiniMax-M2.7 should route to the MiniMax base URL"
+                );
+            }
+            other => panic!("Expected ProviderClient::OpenAi for MiniMax-M2.7, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn moonshot_model_uses_moonshot_config_not_openai() {
+        let _lock = env_lock();
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", Some("test-moonshot-key"));
+        let _moonshot_base_url = EnvVarGuard::set("MOONSHOT_BASE_URL", None);
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+
+        let client = ProviderClient::from_model("moonshot/kimi-k2-0905");
+
+        assert!(
+            client.is_ok(),
+            "moonshot/kimi-k2-0905 with MOONSHOT_API_KEY set should build successfully, got: {:?}",
+            client.err()
+        );
+
+        match client.unwrap() {
+            ProviderClient::OpenAi(openai_client) => {
+                assert_eq!(
+                    openai_client.base_url(),
+                    "https://api.moonshot.cn/v1",
+                    "moonshot/kimi-k2-0905 should route to the Moonshot AI base URL"
+                );
+            }
+            other => {
+                panic!("Expected ProviderClient::OpenAi for moonshot/kimi-k2-0905, got: {other:?}")
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ use crate::types::{MessageRequest, MessageResponse};
 
 pub mod anthropic;
 pub mod openai_compat;
+pub mod presets;
 
 #[allow(dead_code)]
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send + 'a>>;
@@ -49,174 +50,17 @@ pub struct ModelTokenLimit {
     pub context_window_tokens: u32,
 }
 
-const MODEL_REGISTRY: &[(&str, ProviderMetadata)] = &[
-    (
-        "opus",
-        ProviderMetadata {
-            provider: ProviderKind::Anthropic,
-            auth_env: "ANTHROPIC_API_KEY",
-            base_url_env: "ANTHROPIC_BASE_URL",
-            default_base_url: anthropic::DEFAULT_BASE_URL,
-        },
-    ),
-    (
-        "sonnet",
-        ProviderMetadata {
-            provider: ProviderKind::Anthropic,
-            auth_env: "ANTHROPIC_API_KEY",
-            base_url_env: "ANTHROPIC_BASE_URL",
-            default_base_url: anthropic::DEFAULT_BASE_URL,
-        },
-    ),
-    (
-        "haiku",
-        ProviderMetadata {
-            provider: ProviderKind::Anthropic,
-            auth_env: "ANTHROPIC_API_KEY",
-            base_url_env: "ANTHROPIC_BASE_URL",
-            default_base_url: anthropic::DEFAULT_BASE_URL,
-        },
-    ),
-    (
-        "grok",
-        ProviderMetadata {
-            provider: ProviderKind::Xai,
-            auth_env: "XAI_API_KEY",
-            base_url_env: "XAI_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-        },
-    ),
-    (
-        "grok-3",
-        ProviderMetadata {
-            provider: ProviderKind::Xai,
-            auth_env: "XAI_API_KEY",
-            base_url_env: "XAI_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-        },
-    ),
-    (
-        "grok-mini",
-        ProviderMetadata {
-            provider: ProviderKind::Xai,
-            auth_env: "XAI_API_KEY",
-            base_url_env: "XAI_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-        },
-    ),
-    (
-        "grok-3-mini",
-        ProviderMetadata {
-            provider: ProviderKind::Xai,
-            auth_env: "XAI_API_KEY",
-            base_url_env: "XAI_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-        },
-    ),
-    (
-        "grok-2",
-        ProviderMetadata {
-            provider: ProviderKind::Xai,
-            auth_env: "XAI_API_KEY",
-            base_url_env: "XAI_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-        },
-    ),
-    (
-        "kimi",
-        ProviderMetadata {
-            provider: ProviderKind::OpenAi,
-            auth_env: "DASHSCOPE_API_KEY",
-            base_url_env: "DASHSCOPE_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_DASHSCOPE_BASE_URL,
-        },
-    ),
-];
-
 #[must_use]
 pub fn resolve_model_alias(model: &str) -> String {
     let trimmed = model.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    MODEL_REGISTRY
-        .iter()
-        .find_map(|(alias, metadata)| {
-            (*alias == lower).then_some(match metadata.provider {
-                ProviderKind::Anthropic => match *alias {
-                    "opus" => "claude-opus-4-6",
-                    "sonnet" => "claude-sonnet-4-6",
-                    "haiku" => "claude-haiku-4-5-20251213",
-                    _ => trimmed,
-                },
-                ProviderKind::Xai => match *alias {
-                    "grok" | "grok-3" => "grok-3",
-                    "grok-mini" | "grok-3-mini" => "grok-3-mini",
-                    "grok-2" => "grok-2",
-                    _ => trimmed,
-                },
-                ProviderKind::OpenAi => match *alias {
-                    "kimi" => "kimi-k2.5",
-                    _ => trimmed,
-                },
-            })
-        })
-        .map_or_else(|| trimmed.to_string(), ToOwned::to_owned)
+    presets::resolve_builtin_model_alias(trimmed)
+        .map_or_else(|| trimmed.to_string(), str::to_string)
 }
 
 #[must_use]
 pub fn metadata_for_model(model: &str) -> Option<ProviderMetadata> {
     let canonical = resolve_model_alias(model);
-    if canonical.starts_with("claude") {
-        return Some(ProviderMetadata {
-            provider: ProviderKind::Anthropic,
-            auth_env: "ANTHROPIC_API_KEY",
-            base_url_env: "ANTHROPIC_BASE_URL",
-            default_base_url: anthropic::DEFAULT_BASE_URL,
-        });
-    }
-    if canonical.starts_with("grok") {
-        return Some(ProviderMetadata {
-            provider: ProviderKind::Xai,
-            auth_env: "XAI_API_KEY",
-            base_url_env: "XAI_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-        });
-    }
-    // Explicit provider-namespaced models (e.g. "openai/gpt-4.1-mini") must
-    // route to the correct provider regardless of which auth env vars are set.
-    // Without this, detect_provider_kind falls through to the auth-sniffer
-    // order and misroutes to Anthropic if ANTHROPIC_API_KEY is present.
-    if canonical.starts_with("openai/") || canonical.starts_with("gpt-") {
-        return Some(ProviderMetadata {
-            provider: ProviderKind::OpenAi,
-            auth_env: "OPENAI_API_KEY",
-            base_url_env: "OPENAI_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_OPENAI_BASE_URL,
-        });
-    }
-    // Alibaba DashScope compatible-mode endpoint. Routes qwen/* and bare
-    // qwen-* model names (qwen-max, qwen-plus, qwen-turbo, qwen-qwq, etc.)
-    // to the OpenAI-compat client pointed at DashScope's /compatible-mode/v1.
-    // Uses the OpenAi provider kind because DashScope speaks the OpenAI REST
-    // shape — only the base URL and auth env var differ.
-    if canonical.starts_with("qwen/") || canonical.starts_with("qwen-") {
-        return Some(ProviderMetadata {
-            provider: ProviderKind::OpenAi,
-            auth_env: "DASHSCOPE_API_KEY",
-            base_url_env: "DASHSCOPE_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_DASHSCOPE_BASE_URL,
-        });
-    }
-    // Kimi models (kimi-k2.5, kimi-k1.5, etc.) via DashScope compatible-mode.
-    // Routes kimi/* and kimi-* model names to DashScope endpoint.
-    if canonical.starts_with("kimi/") || canonical.starts_with("kimi-") {
-        return Some(ProviderMetadata {
-            provider: ProviderKind::OpenAi,
-            auth_env: "DASHSCOPE_API_KEY",
-            base_url_env: "DASHSCOPE_BASE_URL",
-            default_base_url: openai_compat::DEFAULT_DASHSCOPE_BASE_URL,
-        });
-    }
-    None
+    presets::metadata_for_model(&canonical)
 }
 
 #[must_use]
@@ -255,8 +99,12 @@ pub fn max_tokens_for_model(model: &str) -> u32 {
     model_token_limit(model).map_or_else(
         || {
             let canonical = resolve_model_alias(model);
-            if canonical.contains("opus") {
+            let lower = canonical.to_ascii_lowercase();
+            let wire_model = lower.strip_prefix("openai/").unwrap_or(&lower);
+            if lower.contains("opus") {
                 32_000
+            } else if wire_model.starts_with("gpt-5") {
+                8_192
             } else {
                 64_000
             }
@@ -352,6 +200,21 @@ const FOREIGN_PROVIDER_ENV_VARS: &[(&str, &str, &str)] = &[
         "DASHSCOPE_API_KEY",
         "Alibaba DashScope",
         "prefix your model name with `qwen/` or `qwen-` (e.g. `--model qwen-plus`) so prefix routing selects the DashScope backend",
+    ),
+    (
+        "DEEPSEEK_API_KEY",
+        "DeepSeek",
+        "use a DeepSeek model name (e.g. `--model deepseek-v4-pro` or `--model deepseek/deepseek-reasoner`) so prefix routing selects the DeepSeek backend",
+    ),
+    (
+        "MINIMAX_API_KEY",
+        "MiniMax",
+        "use a MiniMax model name (e.g. `--model MiniMax-M2.7` or `--model minimax/MiniMax-M2.7`) so prefix routing selects the MiniMax backend",
+    ),
+    (
+        "MOONSHOT_API_KEY",
+        "Moonshot AI",
+        "use a Moonshot model name (e.g. `--model moonshot/kimi-k2-0905`) so prefix routing selects the Moonshot AI backend",
     ),
 ];
 
@@ -550,6 +413,10 @@ mod tests {
         let kind2 = super::metadata_for_model("gpt-4o")
             .map_or_else(|| detect_provider_kind("gpt-4o"), |m| m.provider);
         assert_eq!(kind2, ProviderKind::OpenAi);
+
+        let reasoning_kind = super::metadata_for_model("o3")
+            .map_or_else(|| detect_provider_kind("o3"), |m| m.provider);
+        assert_eq!(reasoning_kind, ProviderKind::OpenAi);
     }
 
     #[test]
@@ -611,9 +478,69 @@ mod tests {
     }
 
     #[test]
+    fn openai_compat_provider_prefixes_route_to_provider_metadata() {
+        let deepseek = super::metadata_for_model("deepseek-v4-pro")
+            .expect("deepseek- prefix must resolve to DeepSeek metadata");
+        assert_eq!(deepseek.provider, ProviderKind::OpenAi);
+        assert_eq!(deepseek.auth_env, "DEEPSEEK_API_KEY");
+        assert_eq!(deepseek.base_url_env, "DEEPSEEK_BASE_URL");
+        assert_eq!(deepseek.default_base_url, "https://api.deepseek.com");
+
+        let deepseek_prefixed = super::metadata_for_model("deepseek/deepseek-reasoner")
+            .expect("deepseek/ prefix must resolve to DeepSeek metadata");
+        assert_eq!(deepseek_prefixed.auth_env, "DEEPSEEK_API_KEY");
+
+        let minimax = super::metadata_for_model("MiniMax-M2.7")
+            .expect("minimax- prefix must resolve to MiniMax metadata");
+        assert_eq!(minimax.provider, ProviderKind::OpenAi);
+        assert_eq!(minimax.auth_env, "MINIMAX_API_KEY");
+        assert_eq!(minimax.base_url_env, "MINIMAX_BASE_URL");
+        assert_eq!(minimax.default_base_url, "https://api.minimaxi.com/v1");
+
+        let minimax_prefixed = super::metadata_for_model("minimax/MiniMax-M2.7")
+            .expect("minimax/ prefix must resolve to MiniMax metadata");
+        assert_eq!(minimax_prefixed.auth_env, "MINIMAX_API_KEY");
+
+        let moonshot = super::metadata_for_model("moonshot/kimi-k2-0905")
+            .expect("moonshot/ prefix must resolve to Moonshot AI metadata");
+        assert_eq!(moonshot.provider, ProviderKind::OpenAi);
+        assert_eq!(moonshot.auth_env, "MOONSHOT_API_KEY");
+        assert_eq!(moonshot.base_url_env, "MOONSHOT_BASE_URL");
+        assert_eq!(moonshot.default_base_url, "https://api.moonshot.cn/v1");
+
+        let moonshot_prefixed = super::metadata_for_model("moonshot-v1-8k")
+            .expect("moonshot- prefix must resolve to Moonshot AI metadata");
+        assert_eq!(moonshot_prefixed.auth_env, "MOONSHOT_API_KEY");
+    }
+
+    #[test]
+    fn responses_prefix_routes_to_openai_responses_metadata() {
+        let meta = super::metadata_for_model("responses/gpt-5.5")
+            .expect("responses/ prefix must resolve to OpenAI Responses metadata");
+        assert_eq!(meta.provider, ProviderKind::OpenAi);
+        assert_eq!(meta.auth_env, "OPENAI_API_KEY");
+        assert_eq!(meta.base_url_env, "OPENAI_BASE_URL");
+        assert_eq!(meta.default_base_url, "https://api.openai.com/v1");
+
+        let prefixed = super::metadata_for_model("openai-responses/gpt-5.5")
+            .expect("openai-responses/ prefix must resolve to OpenAI Responses metadata");
+        assert_eq!(prefixed.auth_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
     fn keeps_existing_max_token_heuristic() {
         assert_eq!(max_tokens_for_model("opus"), 32_000);
         assert_eq!(max_tokens_for_model("grok-3"), 64_000);
+    }
+
+    #[test]
+    fn gpt5_defaults_to_response_friendly_output_budget() {
+        assert_eq!(max_tokens_for_model("gpt-5.2"), 8_192);
+        assert_eq!(max_tokens_for_model("openai/gpt-5.5"), 8_192);
+        assert_eq!(
+            max_tokens_for_model_with_override("openai/gpt-5.5", Some(20_000)),
+            20_000
+        );
     }
 
     #[test]
@@ -753,14 +680,14 @@ mod tests {
     #[test]
     fn returns_context_window_metadata_for_kimi_models() {
         // kimi-k2.5
-        let k25_limit = model_token_limit("kimi-k2.5")
-            .expect("kimi-k2.5 should have token limit metadata");
+        let k25_limit =
+            model_token_limit("kimi-k2.5").expect("kimi-k2.5 should have token limit metadata");
         assert_eq!(k25_limit.max_output_tokens, 16_384);
         assert_eq!(k25_limit.context_window_tokens, 256_000);
 
         // kimi-k1.5
-        let k15_limit = model_token_limit("kimi-k1.5")
-            .expect("kimi-k1.5 should have token limit metadata");
+        let k15_limit =
+            model_token_limit("kimi-k1.5").expect("kimi-k1.5 should have token limit metadata");
         assert_eq!(k15_limit.max_output_tokens, 16_384);
         assert_eq!(k15_limit.context_window_tokens, 256_000);
     }
@@ -768,11 +695,13 @@ mod tests {
     #[test]
     fn kimi_alias_resolves_to_kimi_k25_token_limits() {
         // The "kimi" alias resolves to "kimi-k2.5" via resolve_model_alias()
-        let alias_limit = model_token_limit("kimi")
-            .expect("kimi alias should resolve to kimi-k2.5 limits");
-        let direct_limit = model_token_limit("kimi-k2.5")
-            .expect("kimi-k2.5 should have limits");
-        assert_eq!(alias_limit.max_output_tokens, direct_limit.max_output_tokens);
+        let alias_limit =
+            model_token_limit("kimi").expect("kimi alias should resolve to kimi-k2.5 limits");
+        let direct_limit = model_token_limit("kimi-k2.5").expect("kimi-k2.5 should have limits");
+        assert_eq!(
+            alias_limit.max_output_tokens,
+            direct_limit.max_output_tokens
+        );
         assert_eq!(
             alias_limit.context_window_tokens,
             direct_limit.context_window_tokens
@@ -901,6 +830,9 @@ NO_EQUALS_LINE
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _xai = EnvVarGuard::set("XAI_API_KEY", None);
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let hint = anthropic_missing_credentials_hint();
@@ -919,6 +851,9 @@ NO_EQUALS_LINE
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", Some("sk-openrouter-varleg"));
         let _xai = EnvVarGuard::set("XAI_API_KEY", None);
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let hint = anthropic_missing_credentials_hint()
@@ -950,6 +885,9 @@ NO_EQUALS_LINE
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _xai = EnvVarGuard::set("XAI_API_KEY", Some("xai-test-key"));
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let hint = anthropic_missing_credentials_hint()
@@ -977,6 +915,9 @@ NO_EQUALS_LINE
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _xai = EnvVarGuard::set("XAI_API_KEY", None);
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", Some("sk-dashscope-test"));
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let hint = anthropic_missing_credentials_hint()
@@ -998,12 +939,105 @@ NO_EQUALS_LINE
     }
 
     #[test]
+    fn anthropic_missing_credentials_hint_detects_deepseek_api_key() {
+        // given
+        let _lock = env_lock();
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+        let _xai = EnvVarGuard::set("XAI_API_KEY", None);
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", Some("sk-deepseek-test"));
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
+
+        // when
+        let hint = anthropic_missing_credentials_hint()
+            .expect("DEEPSEEK_API_KEY presence should produce a hint");
+
+        // then
+        assert!(
+            hint.contains("DEEPSEEK_API_KEY is set"),
+            "hint should name DEEPSEEK_API_KEY: {hint}"
+        );
+        assert!(
+            hint.contains("DeepSeek"),
+            "hint should identify the DeepSeek provider: {hint}"
+        );
+        assert!(
+            hint.contains("deepseek"),
+            "hint should suggest a deepseek-prefixed model name: {hint}"
+        );
+    }
+
+    #[test]
+    fn anthropic_missing_credentials_hint_detects_minimax_api_key() {
+        // given
+        let _lock = env_lock();
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+        let _xai = EnvVarGuard::set("XAI_API_KEY", None);
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", Some("sk-minimax-test"));
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
+
+        // when
+        let hint = anthropic_missing_credentials_hint()
+            .expect("MINIMAX_API_KEY presence should produce a hint");
+
+        // then
+        assert!(
+            hint.contains("MINIMAX_API_KEY is set"),
+            "hint should name MINIMAX_API_KEY: {hint}"
+        );
+        assert!(
+            hint.contains("MiniMax"),
+            "hint should identify the MiniMax provider: {hint}"
+        );
+        assert!(
+            hint.contains("minimax"),
+            "hint should suggest a minimax-prefixed model name: {hint}"
+        );
+    }
+
+    #[test]
+    fn anthropic_missing_credentials_hint_detects_moonshot_api_key() {
+        // given
+        let _lock = env_lock();
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+        let _xai = EnvVarGuard::set("XAI_API_KEY", None);
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", Some("sk-moonshot-test"));
+
+        // when
+        let hint = anthropic_missing_credentials_hint()
+            .expect("MOONSHOT_API_KEY presence should produce a hint");
+
+        // then
+        assert!(
+            hint.contains("MOONSHOT_API_KEY is set"),
+            "hint should name MOONSHOT_API_KEY: {hint}"
+        );
+        assert!(
+            hint.contains("Moonshot AI"),
+            "hint should identify the Moonshot AI provider: {hint}"
+        );
+        assert!(
+            hint.contains("moonshot"),
+            "hint should suggest a moonshot-prefixed model name: {hint}"
+        );
+    }
+
+    #[test]
     fn anthropic_missing_credentials_hint_prefers_openai_when_multiple_foreign_creds_set() {
         // given
         let _lock = env_lock();
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", Some("sk-openrouter-varleg"));
         let _xai = EnvVarGuard::set("XAI_API_KEY", Some("xai-test-key"));
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", Some("sk-dashscope-test"));
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", Some("sk-deepseek-test"));
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", Some("sk-minimax-test"));
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let hint = anthropic_missing_credentials_hint()
@@ -1027,6 +1061,9 @@ NO_EQUALS_LINE
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _xai = EnvVarGuard::set("XAI_API_KEY", None);
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let error = anthropic_missing_credentials();
@@ -1061,6 +1098,9 @@ NO_EQUALS_LINE
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", Some("sk-openrouter-varleg"));
         let _xai = EnvVarGuard::set("XAI_API_KEY", None);
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let error = anthropic_missing_credentials();
@@ -1104,6 +1144,9 @@ NO_EQUALS_LINE
         let _openai = EnvVarGuard::set("OPENAI_API_KEY", Some(""));
         let _xai = EnvVarGuard::set("XAI_API_KEY", None);
         let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
 
         // when
         let hint = anthropic_missing_credentials_hint();

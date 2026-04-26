@@ -1219,8 +1219,8 @@ mod tests {
             PermissionPolicy::new(PermissionMode::DangerFullAccess),
             vec!["system".to_string()],
             &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
-                vec![shell_snippet("printf 'pre hook ran'")],
-                vec![shell_snippet("printf 'post hook ran'")],
+                vec![emit_stdout("pre hook ran")],
+                vec![emit_stdout("post hook ran")],
                 Vec::new(),
             )),
         );
@@ -1494,12 +1494,50 @@ mod tests {
 
     #[cfg(windows)]
     fn shell_snippet(script: &str) -> String {
-        script.replace('\'', "\"")
+        if let Some((text, code)) = parse_printf_exit(script) {
+            return format!("{} & exit /b {code}", emit_stdout(text));
+        }
+        if let Some(text) = parse_printf_only(script) {
+            return emit_stdout(text);
+        }
+        script.to_string()
     }
 
     #[cfg(not(windows))]
     fn shell_snippet(script: &str) -> String {
         script.to_string()
+    }
+
+    #[cfg(windows)]
+    fn emit_stdout(text: &str) -> String {
+        format!("echo {}", escape_cmd_text(text))
+    }
+
+    #[cfg(not(windows))]
+    fn emit_stdout(text: &str) -> String {
+        format!("printf '{text}'")
+    }
+
+    #[cfg(windows)]
+    fn parse_printf_exit(script: &str) -> Option<(&str, &str)> {
+        let rest = script.strip_prefix("printf '")?;
+        let (text, suffix) = rest.split_once("'; exit ")?;
+        Some((text, suffix))
+    }
+
+    #[cfg(windows)]
+    fn parse_printf_only(script: &str) -> Option<&str> {
+        script.strip_prefix("printf '")?.strip_suffix('\'')
+    }
+
+    #[cfg(windows)]
+    fn escape_cmd_text(text: &str) -> String {
+        text.replace('^', "^^")
+            .replace('&', "^&")
+            .replace('|', "^|")
+            .replace('<', "^<")
+            .replace('>', "^>")
+            .replace('"', "^\"")
     }
 
     #[test]

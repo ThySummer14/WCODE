@@ -23,6 +23,11 @@ pub use providers::openai_compat::{
     build_chat_completion_request, flatten_tool_result_content, is_reasoning_model,
     model_rejects_is_error_field, translate_message, OpenAiCompatClient, OpenAiCompatConfig,
 };
+pub use providers::presets::{
+    openai_compat_config_for_model, provider_preset, provider_preset_for_model, provider_presets,
+    provider_profile, provider_profile_for_model, provider_profiles, ProviderApiFormat,
+    ProviderPreset, ProviderProfile,
+};
 pub use providers::{
     detect_provider_kind, max_tokens_for_model, max_tokens_for_model_with_override,
     resolve_model_alias, ProviderKind,
