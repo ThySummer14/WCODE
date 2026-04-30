@@ -1159,9 +1159,13 @@ second line'); [Console]::Error.Write('stderr warning'); exit 1",
     }
 
     fn sleep_command() -> String {
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
             powershell_command("Start-Sleep -Seconds 5")
-        } else {
+        }
+
+        #[cfg(not(windows))]
+        {
             "sleep 5".to_string()
         }
     }
