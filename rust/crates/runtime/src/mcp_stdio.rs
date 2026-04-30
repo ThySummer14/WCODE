@@ -1005,12 +1005,13 @@ impl McpServerManager {
     }
 
     fn should_reset_server(error: &McpServerManagerError) -> bool {
-        matches!(
-            error,
+        match error {
             McpServerManagerError::Transport { .. }
-                | McpServerManagerError::Timeout { .. }
-                | McpServerManagerError::InvalidResponse { .. }
-        )
+            | McpServerManagerError::Timeout { .. }
+            | McpServerManagerError::InvalidResponse { .. } => true,
+            McpServerManagerError::JsonRpc { method, .. } => *method == "tools/list",
+            _ => false,
+        }
     }
 
     async fn run_process_request<T, F>(
@@ -1115,6 +1116,7 @@ impl McpServerManager {
             };
 
             if let Some(error) = response.error {
+                self.reset_server(server_name).await?;
                 return Err(McpServerManagerError::JsonRpc {
                     server_name: server_name.to_string(),
                     method: "initialize",
@@ -1729,6 +1731,14 @@ mod tests {
             "    method = request['method']",
             "    log(method)",
             "    if method == 'initialize':",
+            "        if FAIL_ONCE_MODE == 'initialize_jsonrpc_error' and should_fail_once():",
+            "            log('initialize-jsonrpc-error')",
+            "            send_message({",
+            "                'jsonrpc': '2.0',",
+            "                'id': request['id'],",
+            "                'error': {'code': -32002, 'message': 'initialize failed once'},",
+            "            })",
+            "            continue",
             "        if FAIL_ONCE_MODE == 'initialize_hang' and should_fail_once():",
             "            log('initialize-hang')",
             "            while True:",
@@ -1744,6 +1754,14 @@ mod tests {
             "            }",
             "        })",
             "    elif method == 'tools/list':",
+            "        if FAIL_ONCE_MODE == 'tools_list_jsonrpc_error' and should_fail_once():",
+            "            log('tools-list-jsonrpc-error')",
+            "            send_message({",
+            "                'jsonrpc': '2.0',",
+            "                'id': request['id'],",
+            "                'error': {'code': -32003, 'message': 'tools list failed once'},",
+            "            })",
+            "            continue",
             "        send_message({",
             "            'jsonrpc': '2.0',",
             "            'id': request['id'],",
@@ -2641,6 +2659,153 @@ mod tests {
                     "tools/call-disconnect",
                     "initialize",
                     "tools/call",
+                ]
+            );
+
+            manager.shutdown().await.expect("shutdown");
+            cleanup_script(&script_path);
+        });
+    }
+
+    #[test]
+    fn given_initialize_jsonrpc_error_once_when_discover_tools_then_manager_resets_and_next_attempt_succeeds(
+    ) {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let script_path = write_manager_mcp_server_script();
+            let root = script_path.parent().expect("script parent");
+            let log_path = root.join("initialize-jsonrpc-error.log");
+            let marker_path = root.join("initialize-jsonrpc-error.marker");
+            let servers = BTreeMap::from([(
+                "alpha".to_string(),
+                manager_server_config_with_env(
+                    &script_path,
+                    "alpha",
+                    &log_path,
+                    BTreeMap::from([
+                        (
+                            "MCP_FAIL_ONCE_MODE".to_string(),
+                            "initialize_jsonrpc_error".to_string(),
+                        ),
+                        (
+                            "MCP_FAIL_ONCE_MARKER".to_string(),
+                            marker_path.to_string_lossy().into_owned(),
+                        ),
+                    ]),
+                ),
+            )]);
+            let mut manager = McpServerManager::from_servers(&servers);
+
+            let first_error = manager
+                .discover_tools()
+                .await
+                .expect_err("first discovery should surface initialize jsonrpc error");
+            match first_error {
+                McpServerManagerError::JsonRpc {
+                    server_name,
+                    method,
+                    error,
+                } => {
+                    assert_eq!(server_name, "alpha");
+                    assert_eq!(method, "initialize");
+                    assert_eq!(error.code, -32002);
+                    assert_eq!(error.message, "initialize failed once");
+                }
+                other => panic!("expected initialize JsonRpc error, got {other:?}"),
+            }
+
+            let tools = manager
+                .discover_tools()
+                .await
+                .expect("second discovery should succeed after reset");
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].qualified_name, mcp_tool_name("alpha", "echo"));
+
+            let log = fs::read_to_string(&log_path).expect("read log");
+            assert_eq!(
+                log.lines().collect::<Vec<_>>(),
+                vec![
+                    "initialize",
+                    "initialize-jsonrpc-error",
+                    "initialize",
+                    "tools/list"
+                ]
+            );
+
+            manager.shutdown().await.expect("shutdown");
+            cleanup_script(&script_path);
+        });
+    }
+
+    #[test]
+    fn given_tools_list_jsonrpc_error_once_when_discover_tools_then_manager_resets_before_next_attempt(
+    ) {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let script_path = write_manager_mcp_server_script();
+            let root = script_path.parent().expect("script parent");
+            let log_path = root.join("tools-list-jsonrpc-error.log");
+            let marker_path = root.join("tools-list-jsonrpc-error.marker");
+            let servers = BTreeMap::from([(
+                "alpha".to_string(),
+                manager_server_config_with_env(
+                    &script_path,
+                    "alpha",
+                    &log_path,
+                    BTreeMap::from([
+                        (
+                            "MCP_FAIL_ONCE_MODE".to_string(),
+                            "tools_list_jsonrpc_error".to_string(),
+                        ),
+                        (
+                            "MCP_FAIL_ONCE_MARKER".to_string(),
+                            marker_path.to_string_lossy().into_owned(),
+                        ),
+                    ]),
+                ),
+            )]);
+            let mut manager = McpServerManager::from_servers(&servers);
+
+            let first_error = manager
+                .discover_tools()
+                .await
+                .expect_err("first discovery should surface tools/list jsonrpc error");
+            match first_error {
+                McpServerManagerError::JsonRpc {
+                    server_name,
+                    method,
+                    error,
+                } => {
+                    assert_eq!(server_name, "alpha");
+                    assert_eq!(method, "tools/list");
+                    assert_eq!(error.code, -32003);
+                    assert_eq!(error.message, "tools list failed once");
+                }
+                other => panic!("expected tools/list JsonRpc error, got {other:?}"),
+            }
+
+            let tools = manager
+                .discover_tools()
+                .await
+                .expect("second discovery should succeed after reset");
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].qualified_name, mcp_tool_name("alpha", "echo"));
+
+            let log = fs::read_to_string(&log_path).expect("read log");
+            assert_eq!(
+                log.lines().collect::<Vec<_>>(),
+                vec![
+                    "initialize",
+                    "tools/list",
+                    "tools-list-jsonrpc-error",
+                    "initialize",
+                    "tools/list"
                 ]
             );
 

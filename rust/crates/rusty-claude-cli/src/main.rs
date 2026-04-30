@@ -24,11 +24,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use api::{
-    detect_provider_kind, max_tokens_for_model_with_override, provider_preset,
-    provider_preset_for_model, provider_presets, resolve_startup_auth_source, AnthropicClient,
-    AuthSource, ContentBlockDelta, InputContentBlock, InputMessage, MessageRequest,
-    MessageResponse, OutputContentBlock, PromptCache, ProviderApiFormat,
-    ProviderClient as ApiProviderClient, ProviderKind, ProviderPreset,
+    detect_provider_kind, max_tokens_for_model_with_override, non_empty_env_value_source,
+    provider_preset, provider_preset_for_model, provider_presets, resolve_startup_auth_source,
+    AnthropicClient, AuthSource, ContentBlockDelta, EnvValueSource, InputContentBlock,
+    InputMessage, MessageRequest, MessageResponse, OutputContentBlock, PromptCache,
+    ProviderApiFormat, ProviderClient as ApiProviderClient, ProviderKind, ProviderPreset,
     StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 
@@ -1773,7 +1773,7 @@ fn parse_permission_mode_arg(value: &str) -> Result<PermissionMode, String> {
     normalize_permission_mode(value)
         .ok_or_else(|| {
             format!(
-                "unsupported permission mode '{value}'. Use read-only, workspace-write, or danger-full-access."
+                "unsupported permission mode '{value}'. Use read-only/plan, workspace-write/acceptEdits, or danger-full-access/dontAsk."
             )
         })
         .map(permission_mode_from_label)
@@ -1850,6 +1850,146 @@ fn provider_label(kind: ProviderKind) -> &'static str {
 fn format_connected_line(model: &str) -> String {
     let provider = provider_label(detect_provider_kind(model));
     format!("Connected: {model} via {provider}")
+}
+
+const BANNER_RESET: &str = "\x1b[0m";
+const BANNER_DIM: &str = "\x1b[2m";
+const BANNER_LINE: &str = "\x1b[38;5;60m";
+const BANNER_TITLE: &str = "\x1b[1m\x1b[38;5;208m";
+const BANNER_CYAN: &str = "\x1b[38;5;39m";
+const BANNER_GREEN: &str = "\x1b[38;5;82m";
+const BANNER_AMBER: &str = "\x1b[38;5;214m";
+const BANNER_INNER_WIDTH: usize = 104;
+const BANNER_CHIP_LEFT_WIDTH: usize = 40;
+const BANNER_CHIP_RIGHT_WIDTH: usize = 60;
+const BANNER_LABEL_WIDTH: usize = 12;
+
+fn truncate_middle(value: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= max_chars {
+        return value.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+
+    let kept = max_chars - 1;
+    let head_len = kept / 2;
+    let tail_len = kept - head_len;
+    let head = chars.iter().take(head_len).copied().collect::<String>();
+    let tail = chars
+        .iter()
+        .skip(chars.len().saturating_sub(tail_len))
+        .copied()
+        .collect::<String>();
+    format!("{head}…{tail}")
+}
+
+fn pluralize<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+fn format_banner_workspace(summary: GitWorkspaceSummary) -> String {
+    if summary.is_clean() {
+        return "● clean".to_string();
+    }
+
+    let mut details = Vec::new();
+    if summary.staged_files > 0 {
+        details.push(format!(
+            "{} {}",
+            summary.staged_files,
+            pluralize(summary.staged_files, "staged", "staged")
+        ));
+    }
+    if summary.unstaged_files > 0 {
+        details.push(format!(
+            "{} {}",
+            summary.unstaged_files,
+            pluralize(summary.unstaged_files, "unstaged", "unstaged")
+        ));
+    }
+    if summary.untracked_files > 0 {
+        details.push(format!(
+            "{} {}",
+            summary.untracked_files,
+            pluralize(summary.untracked_files, "untracked", "untracked")
+        ));
+    }
+    if summary.conflicted_files > 0 {
+        details.push(format!(
+            "{} {}",
+            summary.conflicted_files,
+            pluralize(summary.conflicted_files, "conflicted", "conflicted")
+        ));
+    }
+
+    let file_word = pluralize(summary.changed_files, "file", "files");
+    if details.is_empty() {
+        format!("● dirty · {} {file_word}", summary.changed_files)
+    } else {
+        format!(
+            "● dirty · {} {file_word} · {}",
+            summary.changed_files,
+            details.join(", ")
+        )
+    }
+}
+
+fn format_banner_chip(label: &str, value: &str, color: &str, width: usize) -> String {
+    let label_len = label.chars().count();
+    let max_value = width.saturating_sub(label_len + 1);
+    let value = truncate_middle(value, max_value);
+    let visual_len = label_len + 1 + value.chars().count();
+    let padding = " ".repeat(width.saturating_sub(visual_len));
+    format!("{BANNER_DIM}{label}{BANNER_RESET} {color}{value}{BANNER_RESET}{padding}")
+}
+
+fn format_banner_frame_line(content: &str) -> String {
+    format!("{BANNER_LINE}│{BANNER_RESET}{content}{BANNER_LINE}│{BANNER_RESET}")
+}
+
+fn format_banner_section_top(title: &str) -> String {
+    let title_len = title.chars().count();
+    let dash_count = BANNER_INNER_WIDTH.saturating_sub(title_len + 3);
+    format!(
+        "{BANNER_LINE}╭─ {title} {}╮{BANNER_RESET}",
+        "─".repeat(dash_count)
+    )
+}
+
+fn format_banner_separator() -> String {
+    format!(
+        "{BANNER_LINE}├{}┤{BANNER_RESET}",
+        "─".repeat(BANNER_INNER_WIDTH)
+    )
+}
+
+fn format_banner_bottom() -> String {
+    format!(
+        "{BANNER_LINE}╰{}╯{BANNER_RESET}",
+        "─".repeat(BANNER_INNER_WIDTH)
+    )
+}
+
+fn format_banner_kv_line(label: &str, value: &str, color: &str) -> String {
+    let max_value = BANNER_INNER_WIDTH
+        .saturating_sub(2 + BANNER_LABEL_WIDTH + 1)
+        .max(1);
+    let value = truncate_middle(value, max_value);
+    let label = format!("{label:<BANNER_LABEL_WIDTH$}");
+    let visual_len = 2 + BANNER_LABEL_WIDTH + 1 + value.chars().count();
+    let padding = " ".repeat(BANNER_INNER_WIDTH.saturating_sub(visual_len));
+    format_banner_frame_line(&format!(
+        "  {BANNER_DIM}{label}{BANNER_RESET} {color}{value}{BANNER_RESET}{padding}"
+    ))
 }
 
 fn filter_tool_specs(
@@ -3366,7 +3506,9 @@ fn parse_git_status_metadata_for(
     cwd: &Path,
     status: Option<&str>,
 ) -> (Option<PathBuf>, Option<String>) {
-    let branch = resolve_git_branch_for(cwd).or_else(|| parse_git_status_branch(status));
+    let branch = resolve_git_branch_for(cwd)
+        .filter(|value| !value.is_empty())
+        .or_else(|| parse_git_status_branch(status));
     let project_root = find_git_root_in(cwd).ok();
     (project_root, branch)
 }
@@ -3721,6 +3863,7 @@ fn detect_broad_cwd() -> Option<PathBuf> {
         return None;
     };
     let is_home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
         .or_else(|| env::var_os("USERPROFILE"))
         .is_some_and(|h| Path::new(&h) == cwd);
     let is_root = cwd.parent().is_none();
@@ -3821,7 +3964,6 @@ fn run_repl(
     let mut editor =
         input::LineEditor::new("> ", cli.repl_completion_candidates().unwrap_or_default());
     println!("{}", cli.startup_banner());
-    println!("{}", format_connected_line(&cli.model));
 
     loop {
         editor.set_completions(cli.repl_completion_candidates().unwrap_or_default());
@@ -4065,13 +4207,13 @@ impl RuntimeMcpState {
                 .iter()
                 .map(|failure| runtime::McpFailedServer {
                     server_name: failure.server_name.clone(),
-                    phase: runtime::McpLifecyclePhase::ToolDiscovery,
+                    phase: failure.phase,
                     error: runtime::McpErrorSurface::new(
-                        runtime::McpLifecyclePhase::ToolDiscovery,
+                        failure.phase,
                         Some(failure.server_name.clone()),
                         failure.error.clone(),
-                        std::collections::BTreeMap::new(),
-                        true,
+                        failure.context.clone(),
+                        failure.recoverable,
                     ),
                 })
                 .chain(discovery.unsupported_servers.iter().map(|server| {
@@ -4427,37 +4569,92 @@ impl LiveCli {
             .as_ref()
             .and_then(|context| context.git_branch.as_deref())
             .unwrap_or("unknown");
-        let workspace = status.as_ref().map_or_else(
-            || "unknown".to_string(),
-            |context| context.git_summary.headline(),
+        let workspace_summary = status.as_ref().map(|context| context.git_summary);
+        let workspace =
+            workspace_summary.map_or_else(|| "unknown".to_string(), format_banner_workspace);
+        let workspace_color = workspace_summary.map_or(BANNER_DIM, |summary| {
+            if summary.is_clean() {
+                BANNER_GREEN
+            } else {
+                BANNER_AMBER
+            }
+        });
+        let branch_color = if git_branch == "unknown" {
+            BANNER_DIM
+        } else {
+            BANNER_GREEN
+        };
+        let permission_color = match self.permission_mode {
+            PermissionMode::DangerFullAccess => BANNER_AMBER,
+            PermissionMode::WorkspaceWrite | PermissionMode::Prompt => BANNER_CYAN,
+            PermissionMode::ReadOnly | PermissionMode::Allow => BANNER_GREEN,
+        };
+        let provider = provider_label(detect_provider_kind(&self.model));
+        let connected = truncate_middle(&format!("Connected · {} via {provider}", self.model), 68);
+        let session_path = self.session.path.display().to_string();
+        let row_one = format!(
+            "  {}  {}",
+            format_banner_chip("Model", &self.model, BANNER_CYAN, BANNER_CHIP_LEFT_WIDTH),
+            format_banner_chip(
+                "Permissions",
+                self.permission_mode.as_str(),
+                permission_color,
+                BANNER_CHIP_RIGHT_WIDTH
+            )
         );
-        let session_path = self.session.path.strip_prefix(Path::new(&cwd)).map_or_else(
-            |_| self.session.path.display().to_string(),
-            |path| path.display().to_string(),
+        let row_two = format!(
+            "  {}  {}",
+            format_banner_chip("Branch", git_branch, branch_color, BANNER_CHIP_LEFT_WIDTH),
+            format_banner_chip(
+                "Workspace",
+                &workspace,
+                workspace_color,
+                BANNER_CHIP_RIGHT_WIDTH
+            )
+        );
+        let footer_primary = format!(
+            "  {}  {}  {}  {}  {}{}",
+            format_banner_chip("/help", "commands", BANNER_CYAN, 14),
+            format_banner_chip("/status", "context", BANNER_CYAN, 17),
+            format_banner_chip("/resume", "session", BANNER_CYAN, 18),
+            format_banner_chip("/diff", "review", BANNER_CYAN, 15),
+            format_banner_chip("/commit", "ship", BANNER_CYAN, 15),
+            " ".repeat(15)
+        );
+        let footer_secondary = format!(
+            "  {}  {}{}",
+            format_banner_chip("Tab", "completion", BANNER_GREEN, 26),
+            format_banner_chip("Shift+Enter", "newline", BANNER_GREEN, 30),
+            " ".repeat(44)
         );
         format!(
-            "\x1b[38;5;196m\
- ██████╗██╗      █████╗ ██╗    ██╗\n\
-██╔════╝██║     ██╔══██╗██║    ██║\n\
-██║     ██║     ███████║██║ █╗ ██║\n\
-██║     ██║     ██╔══██║██║███╗██║\n\
-╚██████╗███████╗██║  ██║╚███╔███╔╝\n\
- ╚═════╝╚══════╝╚═╝  ╚═╝ ╚══╝╚══╝\x1b[0m \x1b[38;5;208mCode\x1b[0m 🦞\n\n\
-  \x1b[2mModel\x1b[0m            {}\n\
-  \x1b[2mPermissions\x1b[0m      {}\n\
-  \x1b[2mBranch\x1b[0m           {}\n\
-  \x1b[2mWorkspace\x1b[0m        {}\n\
-  \x1b[2mDirectory\x1b[0m        {}\n\
-  \x1b[2mSession\x1b[0m          {}\n\
-  \x1b[2mAuto-save\x1b[0m        {}\n\n\
-  Type \x1b[1m/help\x1b[0m for commands · \x1b[1m/status\x1b[0m for live context · \x1b[2m/resume latest\x1b[0m jumps back to the newest session · \x1b[1m/diff\x1b[0m then \x1b[1m/commit\x1b[0m to ship · \x1b[2mTab\x1b[0m for workflow completions · \x1b[2mShift+Enter\x1b[0m for newline",
-            self.model,
-            self.permission_mode.as_str(),
-            git_branch,
-            workspace,
-            cwd,
-            self.session.id,
-            session_path,
+            "{BANNER_TITLE}╭────────────────────────────╮{BANNER_RESET}  {BANNER_GREEN}●{BANNER_RESET} {BANNER_DIM}{connected}{BANNER_RESET}\n\
+{BANNER_TITLE}│           十四行           │{BANNER_RESET}\n\
+{BANNER_TITLE}╰──────────  Code  ──────────╯{BANNER_RESET}\n\n\
+{}\n\
+{}\n\
+{}\n\
+{}\n\
+{}\n\
+{}\n\
+{}\n\
+{}\n\n\
+{}\n\
+{}\n\
+{}\n\
+{}",
+            format_banner_section_top("Session Overview"),
+            format_banner_frame_line(&row_one),
+            format_banner_frame_line(&row_two),
+            format_banner_separator(),
+            format_banner_kv_line("Directory", &cwd, BANNER_DIM),
+            format_banner_kv_line("Session", &self.session.id, BANNER_CYAN),
+            format_banner_kv_line("Auto-save", &session_path, BANNER_DIM),
+            format_banner_bottom(),
+            format_banner_section_top("Command Palette"),
+            format_banner_frame_line(&footer_primary),
+            format_banner_frame_line(&footer_secondary),
+            format_banner_bottom(),
         )
     }
 
@@ -4958,7 +5155,7 @@ impl LiveCli {
 
         let normalized = normalize_permission_mode(&mode).ok_or_else(|| {
             format!(
-                "unsupported permission mode '{mode}'. Use read-only, workspace-write, or danger-full-access."
+                "unsupported permission mode '{mode}'. Use read-only/plan, workspace-write/acceptEdits, or danger-full-access/dontAsk."
             )
         })?;
 
@@ -6168,6 +6365,158 @@ fn api_format_label(api_format: ProviderApiFormat) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderValueSource {
+    Environment,
+    Dotenv,
+    Default,
+}
+
+impl ProviderValueSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::Dotenv => ".env",
+            Self::Default => "default",
+        }
+    }
+
+    const fn display_label(self) -> &'static str {
+        match self {
+            Self::Environment => "environment variable",
+            Self::Dotenv => ".env file",
+            Self::Default => "default",
+        }
+    }
+}
+
+impl From<EnvValueSource> for ProviderValueSource {
+    fn from(value: EnvValueSource) -> Self {
+        match value {
+            EnvValueSource::Environment => Self::Environment,
+            EnvValueSource::Dotenv => Self::Dotenv,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderCredentialStatus {
+    ready: bool,
+    source: Option<ProviderValueSource>,
+    detail: String,
+    next_step: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderBaseUrlStatus {
+    source: ProviderValueSource,
+    value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderResolverStatus {
+    ready: bool,
+    credential: ProviderCredentialStatus,
+    base_url: ProviderBaseUrlStatus,
+}
+
+fn provider_base_url_status(preset: &ProviderPreset) -> ProviderBaseUrlStatus {
+    let source = non_empty_env_value_source(preset.base_url_env)
+        .ok()
+        .flatten()
+        .map(ProviderValueSource::from)
+        .unwrap_or(ProviderValueSource::Default);
+    let value = preset.profile().base_url;
+    ProviderBaseUrlStatus { source, value }
+}
+
+fn provider_credential_status(
+    preset: &ProviderPreset,
+) -> Result<ProviderCredentialStatus, Box<dyn std::error::Error>> {
+    let env_source = non_empty_env_value_source(preset.auth_env)?.map(ProviderValueSource::from);
+    match preset.provider {
+        ProviderKind::Anthropic => match AuthSource::from_env_or_saved() {
+            Ok(auth) => {
+                let detail = match auth {
+                    AuthSource::ApiKey(_) => "ANTHROPIC_API_KEY resolved".to_string(),
+                    AuthSource::BearerToken(_) => "ANTHROPIC_AUTH_TOKEN resolved".to_string(),
+                    AuthSource::ApiKeyAndBearer { .. } => {
+                        "ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN resolved".to_string()
+                    }
+                    AuthSource::None => "no Anthropic credential resolved".to_string(),
+                };
+                let source = if matches!(auth, AuthSource::None) {
+                    None
+                } else if env_source.is_some() {
+                    env_source
+                } else {
+                    non_empty_env_value_source("ANTHROPIC_AUTH_TOKEN")?
+                        .map(ProviderValueSource::from)
+                };
+                Ok(ProviderCredentialStatus {
+                    ready: !matches!(auth, AuthSource::None),
+                    source,
+                    detail,
+                    next_step: None,
+                })
+            }
+            Err(api::ApiError::MissingCredentials { hint, .. }) => Ok(ProviderCredentialStatus {
+                ready: false,
+                source: None,
+                detail: "no Anthropic credential resolved".to_string(),
+                next_step: hint.filter(|value| !value.is_empty()).or_else(|| {
+                    Some(
+                        "export ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or place one of them in a .env file in the current working directory".to_string(),
+                    )
+                }),
+            }),
+            Err(error) => Err(Box::new(error)),
+        },
+        ProviderKind::OpenAi | ProviderKind::Xai => {
+            let Some(config) = preset.openai_compat_config() else {
+                return Ok(ProviderCredentialStatus {
+                    ready: false,
+                    source: None,
+                    detail: format!("{} has no OpenAI-compatible config", preset.display_name),
+                    next_step: None,
+                });
+            };
+            match api::OpenAiCompatClient::from_env(config) {
+                Ok(_) => Ok(ProviderCredentialStatus {
+                    ready: true,
+                    source: env_source,
+                    detail: format!("{} resolved", config.api_key_env),
+                    next_step: None,
+                }),
+                Err(api::ApiError::MissingCredentials { hint, .. }) => Ok(ProviderCredentialStatus {
+                    ready: false,
+                    source: None,
+                    detail: format!("{} is not configured", config.api_key_env),
+                    next_step: Some(format!(
+                        "export {} or place it in a .env file in the current working directory{}",
+                        config.api_key_env,
+                        hint.filter(|value| !value.is_empty())
+                            .map(|value| format!("; {value}"))
+                            .unwrap_or_default()
+                    )),
+                }),
+                Err(error) => Err(Box::new(error)),
+            }
+        }
+    }
+}
+
+fn provider_resolver_status(
+    preset: &ProviderPreset,
+) -> Result<ProviderResolverStatus, Box<dyn std::error::Error>> {
+    let credential = provider_credential_status(preset)?;
+    Ok(ProviderResolverStatus {
+        ready: credential.ready,
+        credential,
+        base_url: provider_base_url_status(preset),
+    })
+}
+
 fn format_provider_aliases(preset: &ProviderPreset) -> String {
     if preset.model_aliases.is_empty() {
         return "<none>".to_string();
@@ -6221,29 +6570,48 @@ fn render_providers_report(
         let preset = provider_preset(provider_id).ok_or_else(|| {
             format!("unknown provider id `{provider_id}`. Run `claw providers` to list built-ins.")
         })?;
+        let status = provider_resolver_status(preset)?;
         return Ok(format!(
             "Provider
   Id               {}
   Name             {}
   Provider kind    {}
   API format       {} ({})
-  Auth env         {}
+  Ready            {}
+  Credential       {}
+  Credential via   {}
   Base URL env     {}
+  Base URL source  {}
+  Effective URL    {}
   Default URL      {}
   Default model    {}
   Model prefixes   {}
-  Model aliases    {}",
+  Model aliases    {}{}",
             preset.id,
             preset.display_name,
             provider_label(preset.provider),
             api_format_label(preset.api_format),
             preset.api_format.endpoint_path(),
-            preset.auth_env,
+            Presence::from_bool(status.ready).yes_no(),
+            status.credential.detail,
+            status
+                .credential
+                .source
+                .map(ProviderValueSource::display_label)
+                .unwrap_or("not resolved"),
             preset.base_url_env,
+            status.base_url.source.display_label(),
+            status.base_url.value,
             preset.default_base_url,
             preset.default_model.unwrap_or("<none>"),
             format_provider_prefixes(preset),
-            format_provider_aliases(preset)
+            format_provider_aliases(preset),
+            status
+                .credential
+                .next_step
+                .as_deref()
+                .map(|step| format!("\n  Next step        {step}"))
+                .unwrap_or_default()
         ));
     }
 
@@ -6254,13 +6622,15 @@ fn render_providers_report(
         provider_presets().len()
     )];
     for preset in provider_presets() {
+        let status = provider_resolver_status(preset)?;
         lines.push(format!(
-            "  {id:<24} {name:<24} api={api:<18} auth={auth:<22} base_url_env={base_env:<22} prefixes={prefixes}",
+            "  {id:<24} {name:<24} ready={ready:<7} api={api:<18} auth={auth:<22} base_url={base_url:<8} prefixes={prefixes}",
             id = preset.id,
             name = preset.display_name,
+            ready = if status.ready { "yes" } else { "no" },
             api = api_format_label(preset.api_format),
             auth = preset.auth_env,
-            base_env = preset.base_url_env,
+            base_url = status.base_url.source.as_str(),
             prefixes = format_provider_prefixes(preset)
         ));
     }
@@ -6274,17 +6644,51 @@ fn render_providers_json(
         let preset = provider_preset(provider_id).ok_or_else(|| {
             format!("unknown provider id `{provider_id}`. Run `claw providers` to list built-ins.")
         })?;
+        let status = provider_resolver_status(preset)?;
         return Ok(json!({
             "kind": "provider",
             "secrets": "env_var_names_only",
             "provider": provider_preset_json(preset),
+            "resolver": {
+                "ready": status.ready,
+                "credential": {
+                    "detail": status.credential.detail,
+                    "source": status.credential.source.map(ProviderValueSource::as_str),
+                    "next_step": status.credential.next_step,
+                },
+                "base_url": {
+                    "env": preset.base_url_env,
+                    "source": status.base_url.source.as_str(),
+                    "value": status.base_url.value,
+                    "default": preset.default_base_url,
+                }
+            }
         }));
     }
 
     let providers = provider_presets()
         .iter()
-        .map(provider_preset_json)
-        .collect::<Vec<_>>();
+        .map(|preset| {
+            let status = provider_resolver_status(preset)?;
+            Ok(json!({
+                "preset": provider_preset_json(preset),
+                "resolver": {
+                    "ready": status.ready,
+                    "credential": {
+                        "detail": status.credential.detail,
+                        "source": status.credential.source.map(ProviderValueSource::as_str),
+                        "next_step": status.credential.next_step,
+                    },
+                    "base_url": {
+                        "env": preset.base_url_env,
+                        "source": status.base_url.source.as_str(),
+                        "value": status.base_url.value,
+                        "default": preset.default_base_url,
+                    }
+                }
+            })) as Result<serde_json::Value, Box<dyn std::error::Error>>
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
         "kind": "providers",
         "count": providers.len(),
@@ -6300,6 +6704,7 @@ fn render_provider_activation_report(
     dry_run: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let plan = provider_activation_plan(provider_id, model, model_source, dry_run)?;
+    let status = provider_resolver_status(plan.provider)?;
     apply_provider_activation_plan(&plan)?;
     let target_exists_after = Presence::from_bool(plan.target_config_path.exists());
     Ok(format!(
@@ -6314,10 +6719,14 @@ fn render_provider_activation_report(
   Config exists    {}
   Current model    {}
   {}   model = \"{}\"
-  Auth env         {} ({})
-  Base URL env     {} ({})
+  Ready now        {}
+  Credential       {}
+  Credential via   {}
+  Base URL env     {}
+  Base URL source  {}
+  Effective URL    {}
   Default URL      {}
-  Secrets          env var presence only; values are never printed",
+  Secrets          env var names only; secret values are never printed{}",
         plan.mode.label(),
         plan.provider.display_name,
         plan.provider.id,
@@ -6332,11 +6741,23 @@ fn render_provider_activation_report(
         plan.current_model.as_deref().unwrap_or("<none>"),
         plan.mode.write_label(),
         plan.model,
-        plan.provider.auth_env,
-        plan.auth_env_presence.as_str(),
+        Presence::from_bool(status.ready).yes_no(),
+        status.credential.detail,
+        status
+            .credential
+            .source
+            .map(ProviderValueSource::display_label)
+            .unwrap_or("not resolved"),
         plan.provider.base_url_env,
-        plan.base_url_env_presence.as_str(),
-        plan.provider.default_base_url
+        status.base_url.source.display_label(),
+        status.base_url.value,
+        plan.provider.default_base_url,
+        status
+            .credential
+            .next_step
+            .as_deref()
+            .map(|step| format!("\n  Next step        {step}"))
+            .unwrap_or_default()
     ))
 }
 
@@ -6347,6 +6768,7 @@ fn render_provider_activation_json(
     dry_run: bool,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let plan = provider_activation_plan(provider_id, model, model_source, dry_run)?;
+    let status = provider_resolver_status(plan.provider)?;
     apply_provider_activation_plan(&plan)?;
     let target_exists_after = plan.target_config_path.exists();
     Ok(json!({
@@ -6369,15 +6791,21 @@ fn render_provider_activation_json(
                 "model": plan.model.as_str(),
             },
         },
-        "credential": {
-            "env": plan.provider.auth_env,
-            "present": plan.auth_env_presence.is_present(),
-            "value": "not_printed",
-        },
-        "base_url": {
-            "env": plan.provider.base_url_env,
-            "env_present": plan.base_url_env_presence.is_present(),
-            "default": plan.provider.default_base_url,
+        "resolver": {
+            "ready": status.ready,
+            "credential": {
+                "env": plan.provider.auth_env,
+                "detail": status.credential.detail,
+                "source": status.credential.source.map(ProviderValueSource::as_str),
+                "next_step": status.credential.next_step,
+                "value": "not_printed",
+            },
+            "base_url": {
+                "env": plan.provider.base_url_env,
+                "source": status.base_url.source.as_str(),
+                "value": status.base_url.value,
+                "default": plan.provider.default_base_url,
+            }
         },
         "secrets": "env_var_presence_only",
     }))
@@ -6389,8 +6817,8 @@ fn render_provider_test_report(
     model_source: ProviderActivationModelSource,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let plan = provider_activation_plan(provider_id, model, model_source, true)?;
+    let status = provider_resolver_status(plan.provider)?;
     let config_matches_selected = plan.current_model.as_deref() == Some(plan.model.as_str());
-    let ready = plan.auth_env_presence.is_present();
     Ok(format!(
         "Provider Test
   Result           {}
@@ -6400,15 +6828,17 @@ fn render_provider_test_report(
   API format       {} ({})
   Config model     {}
   Config matches   {}
-  Auth env         {} ({})
-  Base URL env     {} ({})
+  Credential       {}
+  Credential via   {}
+  Base URL env     {}
   Base URL source  {}
+  Effective URL    {}
   Default URL      {}
-  Secrets          env var presence only; values are never printed",
-        if ready {
+  Secrets          env var names only; secret values are never printed{}",
+        if status.ready {
             "ready"
         } else {
-            "missing credential env"
+            "action required"
         },
         plan.provider.display_name,
         plan.provider.id,
@@ -6418,16 +6848,22 @@ fn render_provider_test_report(
         plan.provider.api_format.endpoint_path(),
         plan.current_model.as_deref().unwrap_or("<none>"),
         Presence::from_bool(config_matches_selected).yes_no(),
-        plan.provider.auth_env,
-        plan.auth_env_presence.as_str(),
+        status.credential.detail,
+        status
+            .credential
+            .source
+            .map(ProviderValueSource::display_label)
+            .unwrap_or("not resolved"),
         plan.provider.base_url_env,
-        plan.base_url_env_presence.as_str(),
-        if plan.base_url_env_presence.is_present() {
-            "env var (value not printed)"
-        } else {
-            "default"
-        },
-        plan.provider.default_base_url
+        status.base_url.source.display_label(),
+        status.base_url.value,
+        plan.provider.default_base_url,
+        status
+            .credential
+            .next_step
+            .as_deref()
+            .map(|step| format!("\n  Next step        {step}"))
+            .unwrap_or_default()
     ))
 }
 
@@ -6437,15 +6873,11 @@ fn render_provider_test_json(
     model_source: ProviderActivationModelSource,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let plan = provider_activation_plan(provider_id, model, model_source, true)?;
+    let status = provider_resolver_status(plan.provider)?;
     let config_matches_selected = plan.current_model.as_deref() == Some(plan.model.as_str());
-    let base_url_value = if plan.base_url_env_presence.is_present() {
-        json!("not_printed")
-    } else {
-        json!(plan.provider.default_base_url)
-    };
     Ok(json!({
         "kind": "provider_test",
-        "ready": plan.auth_env_presence.is_present(),
+        "ready": status.ready,
         "network": "not_attempted",
         "provider": provider_preset_json(plan.provider),
         "model": {
@@ -6459,16 +6891,20 @@ fn render_provider_test_json(
             "local_settings_path": plan.target_config_path.display().to_string(),
             "local_settings_exists": plan.target_config_presence.is_present(),
         },
-        "credential": {
-            "env": plan.provider.auth_env,
-            "present": plan.auth_env_presence.is_present(),
-            "value": "not_printed",
-        },
-        "base_url": {
-            "env": plan.provider.base_url_env,
-            "env_present": plan.base_url_env_presence.is_present(),
-            "source": if plan.base_url_env_presence.is_present() { "env" } else { "default" },
-            "value": base_url_value,
+        "resolver": {
+            "credential": {
+                "env": plan.provider.auth_env,
+                "detail": status.credential.detail,
+                "source": status.credential.source.map(ProviderValueSource::as_str),
+                "next_step": status.credential.next_step,
+                "value": "not_printed",
+            },
+            "base_url": {
+                "env": plan.provider.base_url_env,
+                "source": status.base_url.source.as_str(),
+                "value": status.base_url.value,
+                "default": plan.provider.default_base_url,
+            }
         },
         "secrets": "env_var_presence_only",
     }))
@@ -6484,8 +6920,6 @@ struct ProviderActivationPlan {
     target_scope: &'static str,
     target_config_presence: Presence,
     current_model: Option<String>,
-    auth_env_presence: Presence,
-    base_url_env_presence: Presence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6592,8 +7026,6 @@ fn provider_activation_plan(
         target_config_path,
         target_scope: "local",
         current_model: runtime_config.model().map(ToOwned::to_owned),
-        auth_env_presence: Presence::from_env_var(provider.auth_env),
-        base_url_env_presence: Presence::from_env_var(provider.base_url_env),
     })
 }
 
@@ -6853,9 +7285,9 @@ fn init_json_value(report: &crate::init::InitReport, message: &str) -> serde_jso
 
 fn normalize_permission_mode(mode: &str) -> Option<&'static str> {
     match mode.trim() {
-        "read-only" => Some("read-only"),
-        "workspace-write" => Some("workspace-write"),
-        "danger-full-access" => Some("danger-full-access"),
+        "read-only" | "plan" | "default" => Some("read-only"),
+        "workspace-write" | "acceptEdits" | "auto" => Some("workspace-write"),
+        "danger-full-access" | "dontAsk" => Some("danger-full-access"),
         _ => None,
     }
 }
@@ -9113,17 +9545,19 @@ fn format_edit_result(icon: &str, parsed: &serde_json::Value) -> String {
     } else {
         ""
     };
-    let preview = format_structured_patch_preview(parsed).or_else(|| {
-        let old_value = parsed
-            .get("oldString")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let new_value = parsed
-            .get("newString")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        format_patch_preview(old_value, new_value)
-    });
+    let preview = format_structured_patch_preview(parsed)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let old_value = parsed
+                .get("oldString")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            let new_value = parsed
+                .get("newString")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            format_patch_preview(old_value, new_value)
+        });
 
     match preview {
         Some(preview) => format!("{icon} \x1b[1;33m📝 Edited {path}{suffix}\x1b[0m\n{preview}"),
@@ -10536,6 +10970,28 @@ mod tests {
                 model: DEFAULT_MODEL.to_string(),
                 allowed_tools: None,
                 permission_mode: PermissionMode::ReadOnly,
+                base_commit: None,
+                reasoning_effort: None,
+                allow_broad_cwd: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&["--permission-mode=acceptEdits".to_string()]).expect("args should parse"),
+            CliAction::Repl {
+                model: DEFAULT_MODEL.to_string(),
+                allowed_tools: None,
+                permission_mode: PermissionMode::WorkspaceWrite,
+                base_commit: None,
+                reasoning_effort: None,
+                allow_broad_cwd: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&["--permission-mode=dontAsk".to_string()]).expect("args should parse"),
+            CliAction::Repl {
+                model: DEFAULT_MODEL.to_string(),
+                allowed_tools: None,
+                permission_mode: PermissionMode::DangerFullAccess,
                 base_commit: None,
                 reasoning_effort: None,
                 allow_broad_cwd: false,
@@ -12129,10 +12585,13 @@ mod tests {
     }
 
     #[test]
-    fn shared_help_uses_resume_annotation_copy() {
+    fn shared_help_uses_maturity_annotation_copy() {
         let help = commands::render_slash_command_help();
         assert!(help.contains("Slash commands"));
-        assert!(help.contains("works with --resume SESSION.jsonl"));
+        assert!(help.contains("[runtime]         parsed here, executed by the CLI/runtime layer"));
+        assert!(help.contains(
+            "[compat]          compatibility/discoverability entry; may return not implemented"
+        ));
     }
 
     #[test]
@@ -12176,7 +12635,7 @@ mod tests {
         assert!(help.contains("/status"));
         assert!(help.contains("/sandbox"));
         assert!(help.contains("/model [model]"));
-        assert!(help.contains("/permissions [read-only|workspace-write|danger-full-access]"));
+        assert!(help.contains("/permissions [read-only|plan|default|workspace-write|acceptEdits|auto|danger-full-access|dontAsk]"));
         assert!(help.contains("/clear [--confirm]"));
         assert!(help.contains("/cost"));
         assert!(help.contains("/resume <session-path>"));
@@ -12219,7 +12678,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_banner_mentions_workflow_completions() {
+    fn startup_banner_renders_tui_session_overview() {
         let _guard = env_lock();
         // Inject dummy credentials so LiveCli can construct without real Anthropic key
         std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-banner-test");
@@ -12237,8 +12696,24 @@ mod tests {
             .startup_banner()
         });
 
+        assert!(banner.contains("十四行"));
+        assert!(!banner.contains("██████"));
+        assert!(banner.contains("Code"));
+        assert!(banner.contains("Connected"));
+        assert!(banner.contains("Session Overview"));
+        assert!(banner.contains("Model"));
+        assert!(banner.contains("Permissions"));
+        assert!(banner.contains("danger-full-access"));
+        assert!(banner.contains("Directory"));
+        assert!(banner.contains("Auto-save"));
+        assert!(banner.contains("Command Palette"));
+        assert!(banner.contains("/help"));
+        assert!(banner.contains("/status"));
+        assert!(banner.contains("/resume"));
+        assert!(banner.contains("/diff"));
+        assert!(banner.contains("/commit"));
         assert!(banner.contains("Tab"));
-        assert!(banner.contains("workflow completions"));
+        assert!(banner.contains("Shift+Enter"));
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
         std::env::remove_var("ANTHROPIC_API_KEY");
@@ -12580,8 +13055,8 @@ mod tests {
         assert!(report.contains("Providers"));
         assert!(report.contains("openai"));
         assert!(report.contains("OPENAI_API_KEY"));
-        assert!(report.contains("OPENAI_BASE_URL"));
         assert!(report.contains("openai_chat"));
+        assert!(report.contains("base_url="));
         assert!(report.contains("gpt-"));
         assert!(!report.contains("dummy-secret-value-that-must-not-render"));
 
@@ -12685,7 +13160,8 @@ mod tests {
         assert!(report.contains("Result           ready"));
         assert!(report.contains("Network          not attempted"));
         assert!(report.contains("Config matches   yes"));
-        assert!(report.contains("DEEPSEEK_API_KEY (present)"));
+        assert!(report.contains("Credential       DEEPSEEK_API_KEY resolved"));
+        assert!(report.contains("Credential via   environment variable"));
         assert!(!report.contains("dummy-secret-value-that-must-not-render"));
     }
 
@@ -12736,22 +13212,26 @@ mod tests {
         );
         assert_eq!(
             value
-                .pointer("/credential/present")
-                .and_then(serde_json::Value::as_bool),
-            Some(false)
+                .pointer("/resolver/credential/source")
+                .and_then(serde_json::Value::as_str),
+            None
         );
         assert_eq!(
             value
-                .pointer("/credential/value")
+                .pointer("/resolver/credential/value")
                 .and_then(serde_json::Value::as_str),
             Some("not_printed")
         );
         assert_eq!(
             value
-                .pointer("/base_url/source")
+                .pointer("/resolver/base_url/source")
                 .and_then(serde_json::Value::as_str),
             Some("default")
         );
+        assert!(value
+            .pointer("/resolver/credential/next_step")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|step| step.contains("MOONSHOT_API_KEY") && step.contains(".env")));
     }
 
     #[test]
@@ -12837,7 +13317,8 @@ mod tests {
         assert!(report.contains("dry-run (no files changed)"));
         assert!(report.contains("OpenAI-compatible (openai)"));
         assert!(report.contains("model = \"openai/gpt-5.5\""));
-        assert!(report.contains("OPENAI_API_KEY (present)"));
+        assert!(report.contains("Credential       OPENAI_API_KEY resolved"));
+        assert!(report.contains("Credential via   environment variable"));
         assert!(report.contains("settings.local.json"));
         assert!(!report.contains("dummy-secret-value-that-must-not-render"));
     }
@@ -12897,13 +13378,13 @@ mod tests {
         );
         assert_eq!(
             value
-                .pointer("/credential/present")
+                .pointer("/resolver/ready")
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
         assert_eq!(
             value
-                .pointer("/credential/value")
+                .pointer("/resolver/credential/value")
                 .and_then(serde_json::Value::as_str),
             Some("not_printed")
         );
@@ -13142,12 +13623,23 @@ UU conflicted.rs",
     #[test]
     fn normalizes_supported_permission_modes() {
         assert_eq!(normalize_permission_mode("read-only"), Some("read-only"));
+        assert_eq!(normalize_permission_mode("plan"), Some("read-only"));
+        assert_eq!(normalize_permission_mode("default"), Some("read-only"));
         assert_eq!(
             normalize_permission_mode("workspace-write"),
             Some("workspace-write")
         );
         assert_eq!(
+            normalize_permission_mode("acceptEdits"),
+            Some("workspace-write")
+        );
+        assert_eq!(normalize_permission_mode("auto"), Some("workspace-write"));
+        assert_eq!(
             normalize_permission_mode("danger-full-access"),
+            Some("danger-full-access")
+        );
+        assert_eq!(
+            normalize_permission_mode("dontAsk"),
             Some("danger-full-access")
         );
         assert_eq!(normalize_permission_mode("unknown"), None);
@@ -14028,7 +14520,7 @@ UU conflicted.rs",
         );
         assert_eq!(
             search_json["mcp_degraded"]["failed_servers"][0]["phase"],
-            "tool_discovery"
+            "initialize_handshake"
         );
         assert_eq!(
             search_json["mcp_degraded"]["available_tools"][0],
@@ -14054,6 +14546,67 @@ UU conflicted.rs",
             read_json["contents"][0]["text"],
             "contents for file://guide.txt"
         );
+
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn build_runtime_plugin_state_preserves_mcp_initialize_failure_phase_and_context() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        let settings = serde_json::json!({
+            "mcpServers": {
+                "alpha": {
+                    "command": "python3",
+                    "args": [script_path],
+                },
+                "broken": {
+                    "command": "python3",
+                    "args": ["-c", "import sys; sys.exit(0)"],
+                },
+            },
+        });
+        fs::write(
+            config_home.join("settings.json"),
+            serde_json::to_string_pretty(&settings).expect("settings should serialize"),
+        )
+        .expect("write mcp settings");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        let mut executor = CliToolExecutor::new(
+            None,
+            false,
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
+        );
+
+        let search_output = executor
+            .execute("ToolSearch", r#"{"query":"broken","max_results":5}"#)
+            .expect("tool search should execute");
+        let search_json: serde_json::Value =
+            serde_json::from_str(&search_output).expect("search output should be json");
+        let failed = &search_json["mcp_degraded"]["failed_servers"][0];
+        assert_eq!(failed["server_name"], "broken");
+        assert_eq!(failed["phase"], "initialize_handshake");
+        assert_eq!(failed["error"]["phase"], "initialize_handshake");
+        assert_eq!(failed["error"]["recoverable"], false);
+        assert_eq!(failed["error"]["context"]["method"], "initialize");
 
         if let Some(mcp_state) = state.mcp_state {
             mcp_state

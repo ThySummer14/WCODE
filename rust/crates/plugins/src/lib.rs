@@ -3037,6 +3037,19 @@ mod tests {
             .iter()
             .any(|plugin| plugin.metadata.id == "sample-hooks@bundled"));
 
+        let exemplar =
+            load_plugin_from_directory(&PluginManager::bundled_root().join("example-bundled"))
+                .expect("example bundled manifest should load");
+        assert!(exemplar
+            .tools
+            .iter()
+            .any(|tool| tool.name == "context_snapshot"
+                && tool.required_permission == PluginToolPermission::ReadOnly));
+        assert!(exemplar
+            .commands
+            .iter()
+            .any(|command| command.name == "example:status"));
+
         let _ = fs::remove_dir_all(config_home);
     }
 

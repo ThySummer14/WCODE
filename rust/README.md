@@ -79,29 +79,29 @@ Primary artifacts:
 
 | Feature | Status |
 |---------|--------|
-| Anthropic / OpenAI-compatible provider flows + streaming | ✅ |
-| Direct bearer-token auth via `ANTHROPIC_AUTH_TOKEN` | ✅ |
-| Interactive REPL (rustyline) | ✅ |
-| Tool system (bash, read, write, edit, grep, glob) | ✅ |
-| Web tools (search, fetch) | ✅ |
-| Sub-agent / agent surfaces | ✅ |
-| Todo tracking | ✅ |
-| Notebook editing | ✅ |
-| CLAUDE.md / project memory | ✅ |
-| Config file hierarchy (`.claw.json` + merged config sections) | ✅ |
-| Permission system | ✅ |
-| MCP server lifecycle + inspection | ✅ |
-| Session persistence + resume | ✅ |
-| Cost / usage / stats surfaces | ✅ |
-| Git integration | ✅ |
-| Markdown terminal rendering (ANSI) | ✅ |
-| Model aliases (opus/sonnet/haiku) | ✅ |
-| Direct CLI subcommands (`status`, `sandbox`, `agents`, `mcp`, `skills`, `doctor`) | ✅ |
-| Slash commands (including `/skills`, `/agents`, `/mcp`, `/doctor`, `/plugin`, `/subagent`) | ✅ |
-| Hooks (`/hooks`, config-backed lifecycle hooks) | ✅ |
-| Plugin management surfaces | ✅ |
-| Skills inventory / install surfaces | ✅ |
-| Machine-readable JSON output across core CLI surfaces | ✅ |
+| Anthropic / OpenAI-compatible provider flows + streaming | Stable |
+| Direct bearer-token auth via `ANTHROPIC_AUTH_TOKEN` | Stable |
+| Interactive REPL (rustyline) | Stable |
+| Tool system (bash, read, write, edit, grep, glob) | Stable |
+| Web tools (search, fetch) | Stable |
+| Sub-agent / worker / team orchestration surfaces | Experimental |
+| Todo tracking | Stable |
+| Notebook editing | Stable |
+| CLAUDE.md / project memory | Stable |
+| Config file hierarchy (`.claw.json` + merged config sections) | Stable |
+| Permission system | Stable |
+| MCP server lifecycle + inspection | Stable; OAuth helper is partial |
+| Session persistence + resume | Stable |
+| Cost / usage / stats surfaces | Stable |
+| Git integration | Mixed: direct CLI/git helpers are runtime-dispatched or compatibility entries |
+| Markdown terminal rendering (ANSI) | Stable |
+| Model aliases (opus/sonnet/haiku) | Stable |
+| Direct CLI subcommands (`status`, `sandbox`, `agents`, `mcp`, `skills`, `doctor`) | Stable |
+| Slash commands (`/skills`, `/agents`, `/mcp`, `/doctor`, `/plugin`) | Stable for listed commands; broad parity commands are marked `[runtime]` or `[compat]` in `/help` |
+| Hooks (`/hooks`, config-backed lifecycle hooks) | Partial compatibility surface |
+| Plugin management surfaces | Stable for local install/list/enable/disable/update flows |
+| Skills inventory / install surfaces | Stable |
+| Machine-readable JSON output across core CLI surfaces | Stable |
 
 ## Model Aliases
 
@@ -157,12 +157,18 @@ cargo run -p rusty-claude-cli -- --help
 
 Tab completion expands slash commands, model aliases, permission modes, and recent session IDs.
 
+Capability labels are surfaced in the live help text:
+
+- `[runtime]` means the command is parsed by the shared slash registry and executed by the outer CLI/runtime layer.
+- `[compat]` means the command is present for compatibility or discoverability and may report that it is not implemented yet.
+- Tool discovery includes `tool_details` with `maturity`, `source`, and `required_permission` fields so automation can distinguish stable tools from experimental or partial surfaces.
+
 The REPL now exposes a much broader surface than the original minimal shell:
 
 - session / visibility: `/help`, `/status`, `/sandbox`, `/cost`, `/resume`, `/session`, `/version`, `/usage`, `/stats`
 - workspace / git: `/compact`, `/clear`, `/config`, `/memory`, `/init`, `/diff`, `/commit`, `/pr`, `/issue`, `/export`, `/hooks`, `/files`, `/release-notes`
 - discovery / debugging: `/mcp`, `/agents`, `/skills`, `/doctor`, `/tasks`, `/context`, `/desktop`
-- automation / analysis: `/review`, `/advisor`, `/insights`, `/security-review`, `/subagent`, `/team`, `/telemetry`, `/providers`, `/cron`, and more
+- automation / analysis: `/review`, `/advisor`, `/insights`, `/security-review`, `/subagent`, `/team`, `/telemetry`, `/providers`, `/cron`, and more (many are `[compat]` entries until full local handlers land)
 - plugin management: `/plugin` (with aliases `/plugins`, `/marketplace`)
 
 Notable claw-first surfaces now available directly in slash form:
@@ -172,6 +178,10 @@ Notable claw-first surfaces now available directly in slash form:
 - `/doctor`
 - `/plugin [list|install <path>|enable <name>|disable <name>|uninstall <id>|update <id>]`
 - `/subagent [list|steer <target> <msg>|kill <id>]`
+
+Example surfaces:
+- bundled plugin exemplar: `crates/plugins/bundled/example-bundled/`
+- installable skill exemplar: `examples/skills/code-review-checklist/`
 
 See [`../USAGE.md`](../USAGE.md) for usage examples and run `cargo run -p rusty-claude-cli -- --help` for the live canonical command list.
 

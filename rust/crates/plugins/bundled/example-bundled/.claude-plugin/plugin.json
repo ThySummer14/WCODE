@@ -6,5 +6,30 @@
   "hooks": {
     "PreToolUse": ["./hooks/pre.sh"],
     "PostToolUse": ["./hooks/post.sh"]
-  }
+  },
+  "tools": [
+    {
+      "name": "context_snapshot",
+      "description": "Echo a small JSON context snapshot for plugin-tool smoke tests.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": ["note"],
+        "additionalProperties": false
+      },
+      "command": "./tools/context-snapshot.sh",
+      "requiredPermission": "read-only"
+    }
+  ],
+  "commands": [
+    {
+      "name": "example:status",
+      "description": "Print a short status line from the example bundled plugin.",
+      "command": "echo example-bundled ready"
+    }
+  ]
 }

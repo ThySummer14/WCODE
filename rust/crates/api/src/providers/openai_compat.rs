@@ -14,7 +14,7 @@ use crate::types::{
     ToolChoice, ToolDefinition, ToolResultContentBlock, Usage,
 };
 
-use super::{preflight_message_request, Provider, ProviderFuture};
+use super::{missing_credentials_hint, preflight_message_request, Provider, ProviderFuture};
 
 pub const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -197,10 +197,27 @@ impl OpenAiCompatClient {
 
     pub fn from_env(config: OpenAiCompatConfig) -> Result<Self, ApiError> {
         let Some(api_key) = read_env_non_empty(config.api_key_env)? else {
-            return Err(ApiError::missing_credentials(
-                config.provider_name,
-                config.credential_env_vars(),
-            ));
+            let hint = missing_credentials_hint(config.credential_env_vars()).or_else(|| {
+                (config.api_key_env == "OPENAI_API_KEY"
+                    && std::env::var_os(config.base_url_env).is_some())
+                .then(|| {
+                    format!(
+                        "I see {} is set — if you are pointing at a local OpenAI-compatible server that does not require auth, export {} with any non-empty placeholder value so the OpenAI-compatible provider can start.",
+                        config.base_url_env, config.api_key_env
+                    )
+                })
+            });
+            return Err(match hint {
+                Some(hint) => ApiError::missing_credentials_with_hint(
+                    config.provider_name,
+                    config.credential_env_vars(),
+                    hint,
+                ),
+                None => ApiError::missing_credentials(
+                    config.provider_name,
+                    config.credential_env_vars(),
+                ),
+            });
         };
         Ok(Self::new(api_key, config))
     }
@@ -242,31 +259,15 @@ impl OpenAiCompatClient {
         // "missing field 'id'" parse failure.
         if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) {
             if let Some(err_obj) = raw.get("error") {
-                let msg = err_obj
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("provider returned an error")
-                    .to_string();
-                let code = err_obj
-                    .get("code")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|c| c as u16);
-                return Err(ApiError::Api {
-                    status: reqwest::StatusCode::from_u16(code.unwrap_or(400))
-                        .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
-                    error_type: err_obj
-                        .get("type")
-                        .and_then(|t| t.as_str())
-                        .map(str::to_owned),
-                    message: Some(msg),
-                    request_id,
-                    body,
-                    retryable: false,
-                    suggested_action: suggested_action_for_status(
-                        reqwest::StatusCode::from_u16(code.unwrap_or(400))
-                            .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
-                    ),
-                });
+                if let Some(error) = api_error_from_error_object(
+                    &raw,
+                    err_obj,
+                    &body,
+                    request_id.clone(),
+                    "provider returned an error",
+                ) {
+                    return Err(error);
+                }
             }
         }
         if self
@@ -2841,32 +2842,76 @@ fn sse_payload(frame: &str) -> Option<String> {
     Some(payload)
 }
 
-fn stream_error_from_payload(payload: &str) -> Option<ApiError> {
-    let raw = serde_json::from_str::<serde_json::Value>(payload).ok()?;
-    let err_obj = raw.get("error")?;
+const EMBEDDED_REQUEST_ID_FIELDS: &[&str] = &["request_id", "requestId", "request-id"];
+
+fn json_string_field<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| value.get(*key)?.as_str())
+}
+
+fn embedded_error_request_id(
+    raw: &serde_json::Value,
+    err_obj: &serde_json::Value,
+    header_request_id: Option<String>,
+) -> Option<String> {
+    header_request_id.or_else(|| {
+        json_string_field(err_obj, EMBEDDED_REQUEST_ID_FIELDS)
+            .or_else(|| json_string_field(raw, EMBEDDED_REQUEST_ID_FIELDS))
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn api_error_from_error_object(
+    raw: &serde_json::Value,
+    err_obj: &serde_json::Value,
+    body: &str,
+    request_id: Option<String>,
+    fallback_message: &str,
+) -> Option<ApiError> {
+    let serde_json::Value::Object(_) = err_obj else {
+        return None;
+    };
+
     let msg = err_obj
         .get("message")
         .and_then(|m| m.as_str())
-        .unwrap_or("provider returned an error in stream")
+        .unwrap_or(fallback_message)
         .to_string();
-    let code = err_obj
-        .get("code")
-        .and_then(serde_json::Value::as_u64)
-        .map(|c| c as u16);
-    let status = reqwest::StatusCode::from_u16(code.unwrap_or(400))
+    let code = err_obj.get("code");
+    let status_code = code.and_then(serde_json::Value::as_u64).map(|c| c as u16);
+    let status = reqwest::StatusCode::from_u16(status_code.unwrap_or(400))
         .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
+    let error_type = err_obj
+        .get("type")
+        .and_then(|t| t.as_str())
+        .map(str::to_owned);
+    let error_code = code.and_then(|code| match code {
+        serde_json::Value::String(value) => Some(value.as_str()),
+        _ => None,
+    });
+    let retryable = is_retryable_error_context(status, error_type.as_deref(), error_code);
+    let suggested_action =
+        suggested_action_for_error_context(status, error_type.as_deref(), Some(&msg), error_code);
     Some(ApiError::Api {
         status,
-        error_type: err_obj
-            .get("type")
-            .and_then(|t| t.as_str())
-            .map(str::to_owned),
+        error_type,
         message: Some(msg),
-        request_id: None,
-        body: payload.to_string(),
-        retryable: false,
-        suggested_action: suggested_action_for_status(status),
+        request_id: embedded_error_request_id(raw, err_obj, request_id),
+        body: body.to_string(),
+        retryable,
+        suggested_action,
     })
+}
+
+fn stream_error_from_payload(payload: &str) -> Option<ApiError> {
+    let raw = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let err_obj = raw.get("error")?;
+    api_error_from_error_object(
+        &raw,
+        err_obj,
+        payload,
+        None,
+        "provider returned an error in stream",
+    )
 }
 
 fn read_env_non_empty(key: &str) -> Result<Option<String>, ApiError> {
@@ -2887,7 +2932,11 @@ pub fn has_api_key(key: &str) -> bool {
 
 #[must_use]
 pub fn read_base_url(config: OpenAiCompatConfig) -> String {
-    std::env::var(config.base_url_env).unwrap_or_else(|_| config.default_base_url.to_string())
+    std::env::var(config.base_url_env)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| super::dotenv_value(config.base_url_env))
+        .unwrap_or_else(|| config.default_base_url.to_string())
 }
 
 fn chat_completions_endpoint(base_url: &str) -> String {
@@ -2935,16 +2984,19 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     let parsed_error = serde_json::from_str::<ErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
 
-    let suggested_action = suggested_action_for_status(status);
+    let error_type = parsed_error
+        .as_ref()
+        .and_then(|error| error.error.error_type.clone());
+    let message = parsed_error
+        .as_ref()
+        .and_then(|error| error.error.message.clone());
+    let suggested_action =
+        suggested_action_for_error(status, error_type.as_deref(), message.as_deref());
 
     Err(ApiError::Api {
         status,
-        error_type: parsed_error
-            .as_ref()
-            .and_then(|error| error.error.error_type.clone()),
-        message: parsed_error
-            .as_ref()
-            .and_then(|error| error.error.message.clone()),
+        error_type,
+        message,
         request_id,
         body,
         retryable,
@@ -2956,12 +3008,105 @@ const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504)
 }
 
-/// Generate a suggested user action based on the HTTP status code and error context.
-/// This provides actionable guidance when API requests fail.
-fn suggested_action_for_status(status: reqwest::StatusCode) -> Option<String> {
+fn is_retryable_error_context(
+    status: reqwest::StatusCode,
+    error_type: Option<&str>,
+    error_code: Option<&str>,
+) -> bool {
+    is_retryable_status(status) || is_rate_limit_error_context(error_type, error_code)
+}
+
+fn is_rate_limit_error_context(error_type: Option<&str>, error_code: Option<&str>) -> bool {
+    error_code.is_some_and(is_rate_limit_marker) || error_type.is_some_and(is_rate_limit_marker)
+}
+
+fn is_rate_limit_marker(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value.contains("rate_limit")
+        || value.contains("rate-limit")
+        || value.contains("too_many_requests")
+        || value.contains("insufficient_quota")
+}
+
+fn suggested_action_for_error(
+    status: reqwest::StatusCode,
+    error_type: Option<&str>,
+    message: Option<&str>,
+) -> Option<String> {
+    suggested_action_for_error_context(status, error_type, message, None)
+}
+
+fn suggested_action_for_error_context(
+    status: reqwest::StatusCode,
+    error_type: Option<&str>,
+    message: Option<&str>,
+    error_code: Option<&str>,
+) -> Option<String> {
+    let error_code = error_code
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let error_type = error_type
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let message = message
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if is_rate_limit_error_context(error_type.as_deref(), error_code.as_deref()) {
+        return Some("Wait a moment before retrying; consider reducing request rate".to_string());
+    }
+
+    if message.as_deref().is_some_and(|text| {
+        text.contains("context length")
+            || text.contains("maximum context")
+            || text.contains("max context")
+            || (text.contains("token") && text.contains("limit"))
+    }) {
+        return Some("Reduce prompt size or context window before retrying".to_string());
+    }
+
+    if status.as_u16() == 401 {
+        if error_type.as_deref() == Some("invalid_api_key")
+            || message.as_deref().is_some_and(|text| {
+                text.contains("incorrect api key") || text.contains("invalid api key")
+            })
+        {
+            return Some(
+                "Check that the API key matches the selected provider; if you meant a different backend, switch model prefix or provider credentials."
+                    .to_string(),
+            );
+        }
+        return Some("Check API key is set correctly and has not expired".to_string());
+    }
+
+    if status.as_u16() == 403 {
+        return Some("Verify API key has required permissions for this operation".to_string());
+    }
+
+    if status.as_u16() == 404 {
+        if error_type.as_deref() == Some("model_not_found")
+            || message.as_deref().is_some_and(|text| {
+                text.contains("model")
+                    && (text.contains("not found")
+                        || text.contains("does not exist")
+                        || text.contains("no such model"))
+            })
+        {
+            return Some(
+                "Check the model id and routing prefix; for OpenAI-compatible backends, use the provider prefix that matches your credentials and base URL."
+                    .to_string(),
+            );
+        }
+        return Some(
+            "Check the configured base URL and endpoint path; some OpenAI-compatible servers require a different /v1 root."
+                .to_string(),
+        );
+    }
+
     match status.as_u16() {
-        401 => Some("Check API key is set correctly and has not expired".to_string()),
-        403 => Some("Verify API key has required permissions for this operation".to_string()),
         413 => Some("Reduce prompt size or context window before retrying".to_string()),
         429 => Some("Wait a moment before retrying; consider reducing request rate".to_string()),
         500 => Some("Provider server error - retry after a brief wait".to_string()),
@@ -3006,7 +3151,9 @@ mod tests {
     use super::{
         build_chat_completion_request, build_responses_request, chat_completions_endpoint,
         is_reasoning_model, normalize_finish_reason, openai_tool_choice, parse_tool_arguments,
-        responses_endpoint, should_use_responses_api, OpenAiCompatClient, OpenAiCompatConfig,
+        responses_endpoint, should_use_responses_api, stream_error_from_payload,
+        suggested_action_for_error, OpenAiCompatClient, OpenAiCompatConfig, OPENAI_ENV_VARS,
+        XAI_ENV_VARS,
     };
     use crate::error::ApiError;
     use crate::types::{
@@ -4051,20 +4198,220 @@ mod tests {
     }
 
     #[test]
-    fn missing_xai_api_key_is_provider_specific() {
-        let _lock = env_lock();
-        std::env::remove_var("XAI_API_KEY");
-        let error = OpenAiCompatClient::from_env(OpenAiCompatConfig::xai())
-            .expect_err("missing key should error");
-        assert!(matches!(
-            error,
-            ApiError::MissingCredentials {
-                provider: "xAI",
-                ..
-            }
-        ));
+    fn suggested_action_detects_invalid_api_key_mismatch() {
+        let action = suggested_action_for_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some("invalid_api_key"),
+            Some("Incorrect API key provided: sk-ant-test"),
+        )
+        .expect("401 invalid_api_key should produce a suggestion");
+
+        assert!(action.contains("selected provider"), "action was: {action}");
+        assert!(action.contains("different backend"), "action was: {action}");
     }
 
+    #[test]
+    fn suggested_action_detects_model_not_found_routing_issue() {
+        let action = suggested_action_for_error(
+            reqwest::StatusCode::NOT_FOUND,
+            Some("model_not_found"),
+            Some("The model `gpt-foo` does not exist"),
+        )
+        .expect("404 model_not_found should produce a suggestion");
+
+        assert!(action.contains("model id"), "action was: {action}");
+        assert!(action.contains("routing prefix"), "action was: {action}");
+    }
+
+    #[test]
+    fn suggested_action_detects_base_url_misconfiguration() {
+        let action = suggested_action_for_error(
+            reqwest::StatusCode::NOT_FOUND,
+            Some("not_found_error"),
+            Some("Not Found"),
+        )
+        .expect("generic 404 should produce a base URL suggestion");
+
+        assert!(action.contains("base URL"), "action was: {action}");
+        assert!(action.contains("/v1"), "action was: {action}");
+    }
+
+    #[test]
+    fn suggested_action_detects_context_limit_errors_without_413_status() {
+        let action = suggested_action_for_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            Some("invalid_request_error"),
+            Some("This model's maximum context length is 128000 tokens. Please reduce your messages."),
+        )
+        .expect("context length errors should produce a suggestion");
+
+        assert!(
+            action.contains("Reduce prompt size"),
+            "action was: {action}"
+        );
+        assert!(action.contains("context window"), "action was: {action}");
+    }
+
+    #[test]
+    fn stream_error_detects_string_rate_limit_code() {
+        let error = stream_error_from_payload(
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Slow down and retry later","type":"server_error"}}"#,
+        )
+        .expect("stream error payload should parse");
+
+        match error {
+            ApiError::Api {
+                status,
+                error_type,
+                retryable,
+                suggested_action,
+                ..
+            } => {
+                assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+                assert_eq!(error_type.as_deref(), Some("server_error"));
+                assert!(retryable, "rate limit stream errors should be retryable");
+                let suggested_action =
+                    suggested_action.expect("rate limit code should suggest retry pacing");
+                assert!(
+                    suggested_action.contains("reducing request rate"),
+                    "action was: {suggested_action}"
+                );
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream_error_ignores_non_object_error_payload() {
+        let error = stream_error_from_payload(r#"{"error":"temporarily unavailable"}"#);
+
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn stream_error_uses_stream_specific_fallback_message() {
+        let error = stream_error_from_payload(r#"{"error":{"code":400,"type":"server_error"}}"#)
+            .expect("stream error payload should parse");
+
+        match error {
+            ApiError::Api { message, .. } => {
+                assert_eq!(
+                    message.as_deref(),
+                    Some("provider returned an error in stream")
+                );
+            }
+            other => panic!("expected Api error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_openai_api_key_hints_when_xai_key_is_set() {
+        let _lock = env_lock();
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+        let _openai_base = EnvVarGuard::set("OPENAI_BASE_URL", None);
+        let _xai = EnvVarGuard::set("XAI_API_KEY", Some("xai-test-key"));
+
+        let error = OpenAiCompatClient::from_env(OpenAiCompatConfig::openai())
+            .expect_err("missing OpenAI key should error");
+
+        match error {
+            ApiError::MissingCredentials {
+                provider,
+                env_vars,
+                hint,
+            } => {
+                assert_eq!(provider, "OpenAI");
+                assert_eq!(env_vars, OPENAI_ENV_VARS);
+                let hint = hint.expect("foreign xAI credentials should produce a hint");
+                assert!(
+                    hint.contains("XAI_API_KEY is set"),
+                    "hint should name XAI_API_KEY: {hint}"
+                );
+                assert!(hint.contains("xAI"), "hint should identify xAI: {hint}");
+                assert!(
+                    hint.contains("grok"),
+                    "hint should suggest a grok model alias: {hint}"
+                );
+            }
+            other => panic!("expected MissingCredentials, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_xai_api_key_hints_when_openai_key_is_set() {
+        let _lock = env_lock();
+        let _xai = EnvVarGuard::set("XAI_API_KEY", None);
+        let _xai_base = EnvVarGuard::set("XAI_BASE_URL", None);
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", Some("sk-openai-test"));
+
+        let error = OpenAiCompatClient::from_env(OpenAiCompatConfig::xai())
+            .expect_err("missing xAI key should error");
+
+        match error {
+            ApiError::MissingCredentials {
+                provider,
+                env_vars,
+                hint,
+            } => {
+                assert_eq!(provider, "xAI");
+                assert_eq!(env_vars, XAI_ENV_VARS);
+                let hint = hint.expect("foreign OpenAI credentials should produce a hint");
+                assert!(
+                    hint.contains("OPENAI_API_KEY is set"),
+                    "hint should name OPENAI_API_KEY: {hint}"
+                );
+                assert!(
+                    hint.contains("OpenAI-compat"),
+                    "hint should identify the OpenAI-compatible provider: {hint}"
+                );
+                assert!(
+                    hint.contains("openai/"),
+                    "hint should suggest the openai/ prefix routing fix: {hint}"
+                );
+            }
+            other => panic!("expected MissingCredentials, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_openai_api_key_hints_for_local_base_url_placeholder_key() {
+        let _lock = env_lock();
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+        let _openai_base = EnvVarGuard::set("OPENAI_BASE_URL", Some("http://127.0.0.1:11434/v1"));
+        let _xai = EnvVarGuard::set("XAI_API_KEY", None);
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_API_KEY", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_API_KEY", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_API_KEY", None);
+
+        let error = OpenAiCompatClient::from_env(OpenAiCompatConfig::openai())
+            .expect_err("missing OpenAI key should error");
+
+        match error {
+            ApiError::MissingCredentials {
+                provider,
+                env_vars,
+                hint,
+            } => {
+                assert_eq!(provider, "OpenAI");
+                assert_eq!(env_vars, OPENAI_ENV_VARS);
+                let hint = hint.expect("OPENAI_BASE_URL should trigger a local-server hint");
+                assert!(
+                    hint.contains("OPENAI_BASE_URL is set"),
+                    "hint should name OPENAI_BASE_URL: {hint}"
+                );
+                assert!(
+                    hint.contains("OPENAI_API_KEY"),
+                    "hint should tell the user which env var to populate: {hint}"
+                );
+                assert!(
+                    hint.contains("placeholder"),
+                    "hint should explain the placeholder-key workaround for local providers: {hint}"
+                );
+            }
+            other => panic!("expected MissingCredentials, got {other:?}"),
+        }
+    }
     #[test]
     fn endpoint_builder_accepts_base_urls_and_full_endpoints() {
         assert_eq!(
@@ -4108,6 +4455,31 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .expect("env lock")
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let original = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
     }
 
     #[test]

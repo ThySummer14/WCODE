@@ -495,6 +495,47 @@ fn resumed_no_command_emits_restored_json() {
 }
 
 #[test]
+fn resumed_compact_command_emits_json_and_persists_compacted_session() {
+    let temp_dir = unique_temp_dir("resume-compact-json");
+    fs::create_dir_all(&temp_dir).expect("temp dir should exist");
+    let session_path = temp_dir.join("session.jsonl");
+    let mut session = workspace_session(&temp_dir);
+    for index in 0..6 {
+        session
+            .push_user_text(format!("message {index}"))
+            .expect("message write ok");
+    }
+    session.save_to_path(&session_path).expect("persist ok");
+
+    let output = run_claw(
+        &temp_dir,
+        &[
+            "--output-format",
+            "json",
+            "--resume",
+            session_path.to_str().expect("utf8 path"),
+            "/compact",
+        ],
+    );
+
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8");
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("should be json");
+    assert_eq!(parsed["kind"], "compact");
+    assert_eq!(parsed["skipped"], false);
+    assert_eq!(parsed["removed_messages"].as_u64(), Some(2));
+    assert_eq!(parsed["kept_messages"].as_u64(), Some(5));
+
+    let restored = Session::load_from_path(&session_path).expect("compacted session should load");
+    assert_eq!(restored.messages.len(), 5);
+    assert!(restored.compaction.is_some());
+}
+
+#[test]
 fn resumed_stub_command_emits_not_implemented_json() {
     let temp_dir = unique_temp_dir("resume-stub-json");
     fs::create_dir_all(&temp_dir).expect("temp dir should exist");

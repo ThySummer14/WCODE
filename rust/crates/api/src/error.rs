@@ -309,6 +309,7 @@ impl Display for ApiError {
                 message,
                 request_id,
                 body,
+                suggested_action,
                 ..
             } => {
                 if let (Some(error_type), Some(message)) = (error_type, message) {
@@ -316,14 +317,18 @@ impl Display for ApiError {
                     if let Some(request_id) = request_id {
                         write!(f, " [trace {request_id}]")?;
                     }
-                    write!(f, ": {message}")
+                    write!(f, ": {message}")?;
                 } else {
                     write!(f, "api returned {status}")?;
                     if let Some(request_id) = request_id {
                         write!(f, " [trace {request_id}]")?;
                     }
-                    write!(f, ": {body}")
+                    write!(f, ": {body}")?;
                 }
+                if let Some(suggested_action) = suggested_action {
+                    write!(f, " — suggested action: {suggested_action}")?;
+                }
+                Ok(())
             }
             Self::RetriesExhausted {
                 attempts,
@@ -544,16 +549,13 @@ mod tests {
 
     #[test]
     fn missing_credentials_without_hint_renders_the_canonical_message() {
-        // given
         let error = ApiError::missing_credentials(
             "Anthropic",
             &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"],
         );
 
-        // when
         let rendered = error.to_string();
 
-        // then
         assert!(
             rendered.starts_with(
                 "missing Anthropic credentials; export ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY before calling the Anthropic API"
@@ -568,17 +570,14 @@ mod tests {
 
     #[test]
     fn missing_credentials_with_hint_appends_the_hint_after_base_message() {
-        // given
         let error = ApiError::missing_credentials_with_hint(
             "Anthropic",
             &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"],
             "I see OPENAI_API_KEY is set — if you meant to use the OpenAI-compat provider, prefix your model name with `openai/` so prefix routing selects it.",
         );
 
-        // when
         let rendered = error.to_string();
 
-        // then
         assert!(
             rendered.starts_with("missing Anthropic credentials;"),
             "hint should be appended, not replace the base message: {rendered}"
@@ -588,9 +587,30 @@ mod tests {
             rendered.ends_with(hint_marker),
             "rendered error should end with the hint: {rendered}"
         );
-        // Classification semantics are unaffected by the presence of a hint.
         assert_eq!(error.safe_failure_class(), "provider_auth");
         assert!(!error.is_retryable());
         assert_eq!(error.request_id(), None);
+    }
+
+    #[test]
+    fn api_error_renders_suggested_action_when_present() {
+        let error = ApiError::Api {
+            status: reqwest::StatusCode::NOT_FOUND,
+            error_type: Some("model_not_found".to_string()),
+            message: Some("The model `gpt-foo` does not exist".to_string()),
+            request_id: Some("req_suggest_123".to_string()),
+            body: String::new(),
+            retryable: false,
+            suggested_action: Some(
+                "Check the model id and routing prefix before retrying".to_string(),
+            ),
+        };
+
+        let rendered = error.to_string();
+        assert!(rendered.contains("api returned 404 Not Found (model_not_found)"));
+        assert!(rendered.contains("[trace req_suggest_123]"));
+        assert!(rendered.contains("The model `gpt-foo` does not exist"));
+        assert!(rendered
+            .contains("— suggested action: Check the model id and routing prefix before retrying"));
     }
 }

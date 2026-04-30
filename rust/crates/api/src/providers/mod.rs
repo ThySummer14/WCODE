@@ -181,10 +181,10 @@ fn estimate_serialized_tokens<T: Serialize>(value: &T) -> u32 {
         .map_or(0, |bytes| (bytes.len() / 4 + 1) as u32)
 }
 
-/// Env var names used by other provider backends. When Anthropic auth
-/// resolution fails we sniff these so we can hint the user that their
-/// credentials probably belong to a different provider and suggest the
-/// model-prefix routing fix that would select it.
+/// Env var names used by other provider backends. When auth resolution fails
+/// we sniff these so we can hint the user that their credentials probably
+/// belong to a different provider and suggest the model-prefix routing fix
+/// that would select it.
 const FOREIGN_PROVIDER_ENV_VARS: &[(&str, &str, &str)] = &[
     (
         "OPENAI_API_KEY",
@@ -218,18 +218,47 @@ const FOREIGN_PROVIDER_ENV_VARS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvValueSource {
+    Environment,
+    Dotenv,
+}
+
+#[must_use]
+pub fn non_empty_env_value_source(key: &str) -> Result<Option<EnvValueSource>, ApiError> {
+    match std::env::var(key) {
+        Ok(value) if !value.is_empty() => Ok(Some(EnvValueSource::Environment)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            Ok(dotenv_value(key).map(|_| EnvValueSource::Dotenv))
+        }
+        Err(error) => Err(ApiError::from(error)),
+    }
+}
+
 /// Check whether an env var is set to a non-empty value either in the real
 /// process environment or in the working-directory `.env` file. Mirrors the
 /// credential discovery path used by `read_env_non_empty` so the hint text
 /// stays truthful when users rely on `.env` instead of a real export.
 fn env_or_dotenv_present(key: &str) -> bool {
-    match std::env::var(key) {
-        Ok(value) if !value.is_empty() => true,
-        Ok(_) | Err(std::env::VarError::NotPresent) => {
-            dotenv_value(key).is_some_and(|value| !value.is_empty())
+    non_empty_env_value_source(key).ok().flatten().is_some()
+}
+
+/// Produce a hint string describing the first foreign provider credential
+/// that is present in the environment when auth resolution has just failed.
+/// Returns `None` when no foreign credential is set, in which case the caller
+/// should fall back to the plain `missing_credentials` error without a hint.
+pub(crate) fn missing_credentials_hint(foreign_env_vars: &[&str]) -> Option<String> {
+    for (env_var, provider_label, fix_hint) in FOREIGN_PROVIDER_ENV_VARS {
+        if foreign_env_vars.contains(env_var) {
+            continue;
         }
-        Err(_) => false,
+        if env_or_dotenv_present(env_var) {
+            return Some(format!(
+                "I see {env_var} is set — if you meant to use the {provider_label} provider, {fix_hint}."
+            ));
+        }
     }
+    None
 }
 
 /// Produce a hint string describing the first foreign provider credential
@@ -238,14 +267,7 @@ fn env_or_dotenv_present(key: &str) -> bool {
 /// case the caller should fall back to the plain `missing_credentials`
 /// error without a hint.
 pub(crate) fn anthropic_missing_credentials_hint() -> Option<String> {
-    for (env_var, provider_label, fix_hint) in FOREIGN_PROVIDER_ENV_VARS {
-        if env_or_dotenv_present(env_var) {
-            return Some(format!(
-                "I see {env_var} is set — if you meant to use the {provider_label} provider, {fix_hint}."
-            ));
-        }
-    }
-    None
+    missing_credentials_hint(&["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"])
 }
 
 /// Build an Anthropic-specific `MissingCredentials` error, attaching a

@@ -30,7 +30,7 @@ pub use providers::presets::{
 };
 pub use providers::{
     detect_provider_kind, max_tokens_for_model, max_tokens_for_model_with_override,
-    resolve_model_alias, ProviderKind,
+    non_empty_env_value_source, resolve_model_alias, EnvValueSource, ProviderKind,
 };
 pub use sse::{parse_frame, SseParser};
 pub use types::{

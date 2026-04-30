@@ -19,6 +19,12 @@ pub enum TaskStatus {
     Stopped,
 }
 
+impl TaskStatus {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Stopped)
+    }
+}
+
 impl std::fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -68,6 +74,15 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn reject_terminal_task(task_id: &str, status: TaskStatus, action: &str) -> Result<(), String> {
+    if status.is_terminal() {
+        return Err(format!(
+            "task {task_id} is already in terminal state: {status}; cannot {action}"
+        ));
+    }
+    Ok(())
 }
 
 impl TaskRegistry {
@@ -163,6 +178,8 @@ impl TaskRegistry {
             .get_mut(task_id)
             .ok_or_else(|| format!("task not found: {task_id}"))?;
 
+        reject_terminal_task(task_id, task.status, "update")?;
+
         task.messages.push(TaskMessage {
             role: String::from("user"),
             content: message.to_owned(),
@@ -187,6 +204,7 @@ impl TaskRegistry {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| format!("task not found: {task_id}"))?;
+        reject_terminal_task(task_id, task.status, "append output")?;
         task.output.push_str(output);
         task.updated_at = now_secs();
         Ok(())
@@ -198,6 +216,12 @@ impl TaskRegistry {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| format!("task not found: {task_id}"))?;
+        if task.status.is_terminal() && task.status != status {
+            return Err(format!(
+                "task {task_id} is already in terminal state: {}; cannot set status to {status}",
+                task.status
+            ));
+        }
         task.status = status;
         task.updated_at = now_secs();
         Ok(())
@@ -447,6 +471,43 @@ mod tests {
         // then
         assert_eq!(stopped.status, TaskStatus::Stopped);
         assert!(stopped.updated_at >= task.updated_at);
+    }
+
+    #[test]
+    fn terminal_tasks_reject_mutating_updates() {
+        let registry = TaskRegistry::new();
+        let task = registry.create("terminal task", None);
+        registry
+            .set_status(&task.task_id, TaskStatus::Completed)
+            .expect("completion should succeed");
+
+        let update_error = registry
+            .update(&task.task_id, "late context")
+            .expect_err("completed task should reject messages");
+        assert!(update_error.contains("terminal state: completed"));
+        assert!(update_error.contains("cannot update"));
+
+        let output_error = registry
+            .append_output(&task.task_id, "late output")
+            .expect_err("completed task should reject output");
+        assert!(output_error.contains("cannot append output"));
+
+        let status_error = registry
+            .set_status(&task.task_id, TaskStatus::Running)
+            .expect_err("completed task should reject status regression");
+        assert!(status_error.contains("cannot set status to running"));
+    }
+
+    #[test]
+    fn terminal_status_can_be_set_idempotently() {
+        let registry = TaskRegistry::new();
+        let task = registry.create("terminal idempotent", None);
+        registry
+            .set_status(&task.task_id, TaskStatus::Failed)
+            .expect("failure should succeed");
+        registry
+            .set_status(&task.task_id, TaskStatus::Failed)
+            .expect("same terminal status should be idempotent");
     }
 
     #[test]

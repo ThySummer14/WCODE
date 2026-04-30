@@ -36,6 +36,12 @@ pub enum TeamStatus {
     Deleted,
 }
 
+impl TeamStatus {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Deleted)
+    }
+}
+
 impl std::fmt::Display for TeamStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -97,6 +103,12 @@ impl TeamRegistry {
             .teams
             .get_mut(team_id)
             .ok_or_else(|| format!("team not found: {team_id}"))?;
+        if team.status.is_terminal() {
+            return Err(format!(
+                "team {team_id} is already in terminal state: {}",
+                team.status
+            ));
+        }
         team.status = TeamStatus::Deleted;
         team.updated_at = now_secs();
         Ok(team.clone())
@@ -211,6 +223,9 @@ impl CronRegistry {
             .entries
             .get_mut(cron_id)
             .ok_or_else(|| format!("cron not found: {cron_id}"))?;
+        if !entry.enabled {
+            return Err(format!("cron {cron_id} is disabled; cannot record run"));
+        }
         entry.last_run_at = Some(now_secs());
         entry.run_count += 1;
         entry.updated_at = now_secs();
@@ -266,6 +281,22 @@ mod tests {
         // Hard remove
         registry.remove(&t2.team_id);
         assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_team_delete() {
+        let registry = TeamRegistry::new();
+        let team = registry.create("Team A", vec![]);
+        registry
+            .delete(&team.team_id)
+            .expect("first delete should succeed");
+
+        let error = registry
+            .delete(&team.team_id)
+            .expect_err("second delete should be rejected");
+
+        assert!(error.contains("already in terminal state"));
+        assert!(error.contains("deleted"));
     }
 
     #[test]
@@ -505,5 +536,26 @@ mod tests {
         // then
         assert!(!fetched.enabled);
         assert!(fetched.updated_at >= entry.updated_at);
+    }
+
+    #[test]
+    fn disabled_cron_rejects_record_run() {
+        // given
+        let registry = CronRegistry::new();
+        let entry = registry.create("0 0 * * *", "Nightly", None);
+        registry
+            .disable(&entry.cron_id)
+            .expect("disable should succeed");
+
+        // when
+        let error = registry
+            .record_run(&entry.cron_id)
+            .expect_err("disabled cron should reject runs");
+        let fetched = registry.get(&entry.cron_id).expect("entry should exist");
+
+        // then
+        assert!(error.contains("disabled"));
+        assert_eq!(fetched.run_count, 0);
+        assert_eq!(fetched.last_run_at, None);
     }
 }

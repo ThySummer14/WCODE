@@ -97,6 +97,28 @@ impl ToolRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ToolMaturity {
+    Stable,
+    Experimental,
+    Partial,
+    DiscoverabilityOnly,
+    TestOnly,
+}
+
+impl ToolMaturity {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Experimental => "experimental",
+            Self::Partial => "partial",
+            Self::DiscoverabilityOnly => "discoverability-only",
+            Self::TestOnly => "test-only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
     pub name: &'static str,
@@ -320,13 +342,20 @@ impl GlobalToolRegistry {
     ) -> ToolSearchOutput {
         let query = query.trim().to_string();
         let normalized_query = normalize_tool_search_query(&query);
-        let matches = search_tool_specs(&query, max_results.max(1), &self.searchable_tool_specs());
+        let specs = self.searchable_tool_specs();
+        let matches = search_tool_specs(&query, max_results.max(1), &specs);
+        let tool_details = matches
+            .iter()
+            .filter_map(|name| specs.iter().find(|spec| spec.name == *name))
+            .map(tool_search_detail)
+            .collect();
 
         ToolSearchOutput {
             matches,
+            tool_details,
             query,
             normalized_query,
-            total_deferred_tools: self.searchable_tool_specs().len(),
+            total_deferred_tools: specs.len(),
             pending_mcp_servers,
             mcp_degraded,
         }
@@ -354,14 +383,27 @@ impl GlobalToolRegistry {
             .map(|spec| SearchableToolSpec {
                 name: spec.name.to_string(),
                 description: spec.description.to_string(),
+                maturity: tool_maturity(spec.name),
+                source: ToolSourceLabel::Builtin,
+                required_permission: spec.required_permission,
             });
         let runtime = self.runtime_tools.iter().map(|tool| SearchableToolSpec {
             name: tool.name.clone(),
             description: tool.description.clone().unwrap_or_default(),
+            maturity: runtime_tool_maturity(&tool.name),
+            source: ToolSourceLabel::Runtime,
+            required_permission: tool.required_permission,
         });
-        let plugin = self.plugin_tools.iter().map(|tool| SearchableToolSpec {
-            name: tool.definition().name.clone(),
-            description: tool.definition().description.clone().unwrap_or_default(),
+        let plugin = self.plugin_tools.iter().filter_map(|tool| {
+            let required_permission =
+                permission_mode_from_plugin(tool.required_permission()).ok()?;
+            Some(SearchableToolSpec {
+                name: tool.definition().name.clone(),
+                description: tool.definition().description.clone().unwrap_or_default(),
+                maturity: ToolMaturity::Experimental,
+                source: ToolSourceLabel::Plugin,
+                required_permission,
+            })
         });
         builtin.chain(runtime).chain(plugin).collect()
     }
@@ -1842,67 +1884,130 @@ fn from_value<T: for<'de> Deserialize<'de>>(input: &Value) -> Result<T, String> 
 /// ROADMAP #50: Read-only commands targeting CWD paths get `WorkspaceWrite`,
 /// all others remain `DangerFullAccess`.
 fn classify_bash_permission(command: &str) -> PermissionMode {
-    // Read-only commands that are safe when targeting workspace paths
     const READ_ONLY_COMMANDS: &[&str] = &[
         "cat", "head", "tail", "less", "more", "ls", "ll", "dir", "find", "test", "[", "[[",
         "grep", "rg", "awk", "sed", "file", "stat", "readlink", "wc", "sort", "uniq", "cut", "tr",
         "pwd", "echo", "printf",
     ];
 
-    // Get the base command (first word before any args or pipes)
-    let base_cmd = command.split_whitespace().next().unwrap_or("");
-    let base_cmd = base_cmd.split('|').next().unwrap_or("").trim();
-    let base_cmd = base_cmd.split(';').next().unwrap_or("").trim();
-    let base_cmd = base_cmd.split('>').next().unwrap_or("").trim();
-    let base_cmd = base_cmd.split('<').next().unwrap_or("").trim();
-
-    // Check if it's a read-only command
-    let cmd_name = base_cmd.split('/').next_back().unwrap_or(base_cmd);
-    let is_read_only = READ_ONLY_COMMANDS.contains(&cmd_name);
-
-    if !is_read_only {
-        return PermissionMode::DangerFullAccess;
-    }
-
-    // Check if any path argument is outside workspace
-    // Simple heuristic: check for absolute paths not starting with CWD
-    if has_dangerous_paths(command) {
+    if !shell_segments_are_read_only(command, READ_ONLY_COMMANDS) || has_dangerous_paths(command) {
         return PermissionMode::DangerFullAccess;
     }
 
     PermissionMode::WorkspaceWrite
 }
 
-/// Check if command has dangerous paths (outside workspace).
-fn has_dangerous_paths(command: &str) -> bool {
-    // Look for absolute paths
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-
-    for token in tokens {
-        // Skip flags/options
-        if token.starts_with('-') {
-            continue;
-        }
-
-        // Check for absolute paths
-        if token.starts_with('/') || token.starts_with("~/") {
-            // Check if it's within CWD
-            let path =
-                PathBuf::from(token.replace('~', &std::env::var("HOME").unwrap_or_default()));
-            if let Ok(cwd) = std::env::current_dir() {
-                if !path.starts_with(&cwd) {
-                    return true; // Path outside workspace
-                }
-            }
-        }
-
-        // Check for parent directory traversal that escapes workspace
-        if token.contains("../..") || token.starts_with("../") && !token.starts_with("./") {
+fn shell_segments_are_read_only(command: &str, read_only_commands: &[&str]) -> bool {
+    split_shell_segments(command).into_iter().all(|segment| {
+        let Some(command_name) = shell_segment_command_name(segment) else {
             return true;
-        }
+        };
+        read_only_commands.contains(&command_name.as_str())
+    })
+}
+
+fn split_shell_segments(command: &str) -> Vec<&str> {
+    command
+        .split(['|', ';', '&', '\n'])
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+fn shell_segment_command_name(segment: &str) -> Option<String> {
+    let token = segment.split_whitespace().find(|token| {
+        let trimmed = token.trim_matches(|ch| matches!(ch, '"' | '\'' | '(' | ')'));
+        !trimmed.is_empty()
+            && !trimmed.contains('=')
+            && !trimmed.starts_with('-')
+            && !trimmed.starts_with('<')
+            && !trimmed.starts_with('>')
+    })?;
+    let token = token.trim_matches(|ch| matches!(ch, '"' | '\'' | '(' | ')'));
+    token
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(ToString::to_string)
+}
+
+fn has_dangerous_paths(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .filter_map(normalize_shell_path_token)
+        .any(|token| is_dangerous_shell_path(&token))
+}
+
+fn normalize_shell_path_token(token: &str) -> Option<String> {
+    let mut token = token.trim_matches(|ch| matches!(ch, '"' | '\'' | '(' | ')' | ';' | '|'));
+    if token.is_empty() || token.starts_with('-') {
+        return None;
     }
 
-    false
+    let without_fd = token.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if without_fd.starts_with(['>', '<']) {
+        token = without_fd.trim_start_matches(['>', '<', '&']);
+    }
+
+    let token = token.trim_matches(|ch| matches!(ch, '"' | '\'' | ';' | '|'));
+    (!token.is_empty() && token != "&1" && token != "&2").then(|| token.to_string())
+}
+
+fn is_dangerous_shell_path(token: &str) -> bool {
+    let expanded = expand_home_path(token);
+    let path = PathBuf::from(&expanded);
+    if is_absolute_shell_path(&expanded) {
+        return !path_is_within_workspace(&path);
+    }
+
+    escapes_workspace(&expanded)
+}
+
+fn expand_home_path(token: &str) -> String {
+    token
+        .strip_prefix("~/")
+        .and_then(|rest| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| format!("{home}/{rest}"))
+        })
+        .unwrap_or_else(|| token.to_string())
+}
+
+fn is_absolute_shell_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with('~')
+        || path.starts_with("\\\\")
+        || path.starts_with("//")
+        || path.as_bytes().get(0..3).is_some_and(|prefix| {
+            prefix[0].is_ascii_alphabetic()
+                && prefix[1] == b':'
+                && matches!(prefix[2], b'/' | b'\\')
+        })
+}
+
+fn path_is_within_workspace(path: &Path) -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+
+    #[cfg(windows)]
+    {
+        let normalize = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
+        let path = normalize(path);
+        let cwd = normalize(&cwd);
+        path == cwd || path.starts_with(&format!("{cwd}\\"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        path.starts_with(cwd)
+    }
+}
+
+fn escapes_workspace(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized == ".." || normalized.starts_with("../") || normalized.contains("/../")
 }
 
 fn run_bash(input: BashCommandInput) -> Result<String, String> {
@@ -2153,34 +2258,35 @@ fn run_repl(input: ReplInput) -> Result<String, String> {
 /// ROADMAP #50: Read-only commands targeting CWD paths get `WorkspaceWrite`,
 /// all others remain `DangerFullAccess`.
 fn classify_powershell_permission(command: &str) -> PermissionMode {
-    // Read-only commands that are safe when targeting workspace paths
     const READ_ONLY_COMMANDS: &[&str] = &[
-        "Get-Content",
-        "Get-ChildItem",
-        "Test-Path",
-        "Get-Item",
-        "Get-ItemProperty",
-        "Get-FileHash",
-        "Select-String",
+        "get-content",
+        "get-childitem",
+        "test-path",
+        "get-item",
+        "get-itemproperty",
+        "get-filehash",
+        "select-string",
     ];
 
-    // Check if command starts with a read-only cmdlet
-    let cmd_lower = command.trim().to_lowercase();
-    let is_read_only_cmd = READ_ONLY_COMMANDS
-        .iter()
-        .any(|cmd| cmd_lower.starts_with(&cmd.to_lowercase()));
-
-    if !is_read_only_cmd {
+    if !powershell_segments_are_read_only(command, READ_ONLY_COMMANDS)
+        || has_dangerous_paths(command)
+    {
         return PermissionMode::DangerFullAccess;
     }
 
-    // Check if the path is within workspace (CWD or subdirectory)
-    // Extract path from command - look for -Path or positional parameter
-    let path = extract_powershell_path(command);
-    match path {
-        Some(p) if is_within_workspace(&p) => PermissionMode::WorkspaceWrite,
+    match extract_powershell_path(command) {
+        Some(path) if is_within_workspace(&path) => PermissionMode::WorkspaceWrite,
         _ => PermissionMode::DangerFullAccess,
     }
+}
+
+fn powershell_segments_are_read_only(command: &str, read_only_commands: &[&str]) -> bool {
+    split_shell_segments(command).into_iter().all(|segment| {
+        let Some(command_name) = shell_segment_command_name(segment) else {
+            return true;
+        };
+        read_only_commands.contains(&command_name.to_ascii_lowercase().as_str())
+    })
 }
 
 /// Extract the path argument from a `PowerShell` command.
@@ -2619,6 +2725,8 @@ struct AgentJob {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ToolSearchOutput {
     matches: Vec<String>,
+    #[serde(rename = "tool_details")]
+    tool_details: Vec<ToolSearchDetail>,
     query: String,
     normalized_query: String,
     #[serde(rename = "total_deferred_tools")]
@@ -2704,10 +2812,31 @@ struct PlanModeOutput {
     current_local_mode: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ToolSourceLabel {
+    Builtin,
+    Runtime,
+    Plugin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ToolSearchDetail {
+    name: String,
+    description: String,
+    maturity: &'static str,
+    source: ToolSourceLabel,
+    #[serde(rename = "required_permission")]
+    required_permission: String,
+}
+
 #[derive(Debug, Clone)]
 struct SearchableToolSpec {
     name: String,
     description: String,
+    maturity: ToolMaturity,
+    source: ToolSourceLabel,
+    required_permission: PermissionMode,
 }
 
 #[derive(Debug, Serialize)]
@@ -4863,6 +4992,58 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
         .unwrap_or_default()
 }
 
+fn tool_maturity(name: &str) -> ToolMaturity {
+    match name {
+        "bash" | "read_file" | "write_file" | "edit_file" | "glob_search" | "grep_search"
+        | "WebFetch" | "WebSearch" | "TodoWrite" | "Skill" | "NotebookEdit" | "Sleep"
+        | "SendUserMessage" | "Config" | "EnterPlanMode" | "ExitPlanMode" | "StructuredOutput"
+        | "PowerShell" | "AskUserQuestion" | "TaskGet" | "TaskList" | "TaskOutput" | "LSP"
+        | "ListMcpResources" | "ReadMcpResource" | "MCP" => ToolMaturity::Stable,
+        "ToolSearch" => ToolMaturity::DiscoverabilityOnly,
+        "Agent"
+        | "REPL"
+        | "TaskCreate"
+        | "RunTaskPacket"
+        | "TaskStop"
+        | "TaskUpdate"
+        | "WorkerCreate"
+        | "WorkerGet"
+        | "WorkerObserve"
+        | "WorkerResolveTrust"
+        | "WorkerAwaitReady"
+        | "WorkerSendPrompt"
+        | "WorkerRestart"
+        | "WorkerTerminate"
+        | "WorkerObserveCompletion"
+        | "TeamCreate"
+        | "TeamDelete"
+        | "CronCreate"
+        | "CronDelete"
+        | "CronList" => ToolMaturity::Experimental,
+        "McpAuth" | "RemoteTrigger" => ToolMaturity::Partial,
+        "TestingPermission" => ToolMaturity::TestOnly,
+        _ => ToolMaturity::Experimental,
+    }
+}
+
+fn runtime_tool_maturity(name: &str) -> ToolMaturity {
+    if name.starts_with("MCPTool") || name.starts_with("mcp__") {
+        ToolMaturity::Experimental
+    } else {
+        ToolMaturity::Stable
+    }
+}
+
+fn tool_search_detail(spec: &SearchableToolSpec) -> ToolSearchDetail {
+    ToolSearchDetail {
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        maturity: spec.maturity.label(),
+        source: spec.source,
+        required_permission: spec.required_permission.as_str().to_string(),
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn execute_tool_search(input: ToolSearchInput) -> ToolSearchOutput {
     GlobalToolRegistry::builtin().search(&input.query, input.max_results.unwrap_or(5), None, None)
@@ -6139,12 +6320,13 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        agent_permission_policy, allowed_tools_for_subagent, classify_lane_failure,
-        derive_agent_state, execute_agent_with_spawn, execute_tool, extract_recovery_outcome,
-        final_assistant_text, global_cron_registry, maybe_commit_provenance, mvp_tool_specs,
-        permission_mode_from_plugin, persist_agent_terminal_state, push_output_block,
-        run_task_packet, AgentInput, AgentJob, GlobalToolRegistry, LaneEventName, LaneFailureClass,
-        ProviderRuntimeClient, SubagentToolExecutor,
+        agent_permission_policy, allowed_tools_for_subagent, classify_bash_permission,
+        classify_lane_failure, classify_powershell_permission, derive_agent_state,
+        execute_agent_with_spawn, execute_tool, extract_recovery_outcome, final_assistant_text,
+        global_cron_registry, maybe_commit_provenance, mvp_tool_specs, permission_mode_from_plugin,
+        persist_agent_terminal_state, push_output_block, run_task_packet, AgentInput, AgentJob,
+        GlobalToolRegistry, LaneEventName, LaneFailureClass, ProviderRuntimeClient,
+        SubagentToolExecutor,
     };
     use api::OutputContentBlock;
     use runtime::ProviderFallbackConfig;
@@ -7708,6 +7890,15 @@ mod tests {
         let keyword_output: serde_json::Value = serde_json::from_str(&keyword).expect("valid json");
         let matches = keyword_output["matches"].as_array().expect("matches");
         assert!(matches.iter().any(|value| value == "WebSearch"));
+        let web_search_detail = keyword_output["tool_details"]
+            .as_array()
+            .expect("tool details")
+            .iter()
+            .find(|value| value["name"] == "WebSearch")
+            .expect("WebSearch details should be present");
+        assert_eq!(web_search_detail["maturity"], "stable");
+        assert_eq!(web_search_detail["source"], "builtin");
+        assert_eq!(web_search_detail["required_permission"], "read-only");
 
         let selected = execute_tool("ToolSearch", &json!({"query": "select:Agent,Skill"}))
             .expect("ToolSearch should succeed");
@@ -7715,6 +7906,11 @@ mod tests {
             serde_json::from_str(&selected).expect("valid json");
         assert_eq!(selected_output["matches"][0], "Agent");
         assert_eq!(selected_output["matches"][1], "Skill");
+        assert_eq!(
+            selected_output["tool_details"][0]["maturity"],
+            "experimental"
+        );
+        assert_eq!(selected_output["tool_details"][1]["maturity"], "stable");
 
         let aliased = execute_tool("ToolSearch", &json!({"query": "AgentTool"}))
             .expect("ToolSearch should support tool aliases");
@@ -9355,6 +9551,70 @@ printf 'pwsh:%s' "$1"
         let mut registry = super::GlobalToolRegistry::builtin();
         registry.set_enforcer(PermissionEnforcer::new(policy));
         registry
+    }
+
+    #[test]
+    fn bash_permission_classifier_requires_all_segments_to_be_read_only() {
+        assert_eq!(
+            classify_bash_permission("cat Cargo.toml"),
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            classify_bash_permission("cat Cargo.toml | rg package"),
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            classify_bash_permission("cat Cargo.toml | rm target/file"),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            classify_bash_permission("printf ok > generated.txt"),
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            classify_bash_permission("cat Cargo.toml; git status"),
+            PermissionMode::DangerFullAccess
+        );
+    }
+
+    #[test]
+    fn bash_permission_classifier_rejects_paths_outside_workspace() {
+        assert_eq!(
+            classify_bash_permission("cat ../Cargo.toml"),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            classify_bash_permission("cat /etc/passwd"),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            classify_bash_permission("cat C:\\Windows\\System32\\drivers\\etc\\hosts"),
+            PermissionMode::DangerFullAccess
+        );
+    }
+
+    #[test]
+    fn powershell_permission_classifier_requires_all_segments_to_be_read_only() {
+        assert_eq!(
+            classify_powershell_permission("Get-Content .\\Cargo.toml"),
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            classify_powershell_permission("Get-Content .\\Cargo.toml | Select-String package"),
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            classify_powershell_permission(
+                "Get-Content .\\Cargo.toml | Remove-Item .\\target\\file"
+            ),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            classify_powershell_permission(
+                "Get-Content C:\\Windows\\System32\\drivers\\etc\\hosts"
+            ),
+            PermissionMode::DangerFullAccess
+        );
     }
 
     #[test]

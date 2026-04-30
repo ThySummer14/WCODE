@@ -241,7 +241,7 @@ fn provider_activate_writes_local_settings_model() {
 }
 
 #[test]
-fn provider_test_reports_static_readiness_without_writes_or_secret_values() {
+fn provider_test_reports_resolver_readiness_without_writes_or_secret_values() {
     // given
     let temp_dir = unique_temp_dir("provider-test");
     let config_home = temp_dir.join("home").join(".claw");
@@ -271,7 +271,9 @@ fn provider_test_reports_static_readiness_without_writes_or_secret_values() {
     assert!(stdout.contains("Provider Test"));
     assert!(stdout.contains("Result           ready"));
     assert!(stdout.contains("Network          not attempted"));
-    assert!(stdout.contains("DEEPSEEK_API_KEY (present)"));
+    assert!(stdout.contains("Credential       DEEPSEEK_API_KEY resolved"));
+    assert!(stdout.contains("Credential via   environment variable"));
+    assert!(stdout.contains("Effective URL    https://api.deepseek.com"));
     assert!(!stdout.contains("dummy-secret-value-that-must-not-render"));
     assert!(!temp_dir.join(".claw").join("settings.local.json").exists());
 
@@ -347,6 +349,101 @@ fn local_subcommand_help_does_not_fall_through_to_runtime_or_provider_calls() {
     let status_stderr = String::from_utf8(status_help.stderr).expect("stderr should be utf8");
     assert!(!doctor_stderr.contains("auth_unavailable"));
     assert!(!status_stderr.contains("auth_unavailable"));
+
+    fs::remove_dir_all(temp_dir).expect("cleanup temp dir");
+}
+
+#[test]
+fn provider_test_reports_dotenv_credential_and_effective_base_url() {
+    let temp_dir = unique_temp_dir("provider-test-dotenv");
+    let config_home = temp_dir.join("home").join(".claw");
+    fs::create_dir_all(&temp_dir).expect("temp dir should exist");
+    fs::create_dir_all(&config_home).expect("config home should exist");
+    fs::write(
+        temp_dir.join(".env"),
+        "OPENAI_API_KEY=dummy-secret-value-that-must-not-render\nOPENAI_BASE_URL=https://xlabapi.example/v1\n",
+    )
+    .expect("dotenv file should be written");
+
+    let output = command_in(&temp_dir)
+        .env("CLAW_CONFIG_HOME", &config_home)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .args(["provider", "test", "openai", "--model", "openai/gpt-5.5"])
+        .output()
+        .expect("provider test should launch");
+
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    assert!(stdout.contains("Result           ready"));
+    assert!(stdout.contains("Credential       OPENAI_API_KEY resolved"));
+    assert!(stdout.contains("Credential via   .env file"));
+    assert!(stdout.contains("Base URL source  .env file"));
+    assert!(stdout.contains("Effective URL    https://xlabapi.example/v1"));
+    assert!(!stdout.contains("dummy-secret-value-that-must-not-render"));
+
+    fs::remove_dir_all(temp_dir).expect("cleanup temp dir");
+}
+
+#[test]
+fn provider_test_json_reports_resolver_fields_without_secret_values() {
+    let temp_dir = unique_temp_dir("provider-test-json");
+    let config_home = temp_dir.join("home").join(".claw");
+    fs::create_dir_all(&temp_dir).expect("temp dir should exist");
+    fs::create_dir_all(&config_home).expect("config home should exist");
+    fs::write(
+        temp_dir.join(".env"),
+        "OPENAI_API_KEY=dummy-secret-value-that-must-not-render\nOPENAI_BASE_URL=https://xlabapi.example/v1\n",
+    )
+    .expect("dotenv file should be written");
+
+    let output = command_in(&temp_dir)
+        .env("CLAW_CONFIG_HOME", &config_home)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .args([
+            "provider",
+            "test",
+            "openai",
+            "--model",
+            "openai/gpt-5.5",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .expect("provider test should launch");
+
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout should be valid json");
+    assert_eq!(
+        value.get("kind").and_then(serde_json::Value::as_str),
+        Some("provider_test")
+    );
+    assert_eq!(
+        value.get("ready").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        value
+            .pointer("/resolver/credential/source")
+            .and_then(serde_json::Value::as_str),
+        Some(".env")
+    );
+    assert_eq!(
+        value
+            .pointer("/resolver/base_url/source")
+            .and_then(serde_json::Value::as_str),
+        Some(".env")
+    );
+    assert_eq!(
+        value
+            .pointer("/resolver/base_url/value")
+            .and_then(serde_json::Value::as_str),
+        Some("https://xlabapi.example/v1")
+    );
+    assert!(!stdout.contains("dummy-secret-value-that-must-not-render"));
 
     fs::remove_dir_all(temp_dir).expect("cleanup temp dir");
 }

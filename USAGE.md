@@ -513,7 +513,16 @@ cd rust
 ./target/debug/claw agents
 ./target/debug/claw mcp
 ./target/debug/claw skills
+./target/debug/claw plugins
 ./target/debug/claw system-prompt --cwd .. --date 2026-04-04
+```
+
+Example installable surfaces:
+
+```bash
+cd rust
+./target/debug/claw skills install examples/skills/code-review-checklist
+./target/debug/claw plugins list
 ```
 
 ## Session management

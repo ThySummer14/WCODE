@@ -415,20 +415,51 @@ fn has_interesting_extension(candidate: &str) -> bool {
         })
 }
 
+fn strip_line_suffix(candidate: &str) -> &str {
+    match candidate.rsplit_once(':') {
+        Some((path, suffix)) if suffix.chars().all(|char| char.is_ascii_digit()) => path,
+        _ => candidate,
+    }
+}
+
+fn normalize_file_candidate(candidate: &str) -> Option<String> {
+    let candidate = candidate
+        .trim_matches(|char: char| matches!(char, ',' | ';' | ')' | '(' | '"' | '\'' | '`'));
+    let candidate = strip_line_suffix(candidate).trim_end_matches('.');
+    if (candidate.contains('/') || candidate.contains('\\')) && has_interesting_extension(candidate)
+    {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_backtick_file_candidates(content: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut remaining = content;
+    while let Some(start) = remaining.find('`') {
+        let after_start = &remaining[start + 1..];
+        let Some(end) = after_start.find('`') else {
+            break;
+        };
+        if let Some(candidate) = normalize_file_candidate(&after_start[..end]) {
+            files.push(candidate);
+        }
+        remaining = &after_start[end + 1..];
+    }
+    files
+}
+
 fn extract_file_candidates(content: &str) -> Vec<String> {
-    content
-        .split_whitespace()
-        .filter_map(|token| {
-            let candidate = token.trim_matches(|char: char| {
-                matches!(char, ',' | '.' | ':' | ';' | ')' | '(' | '"' | '\'' | '`')
-            });
-            if candidate.contains('/') && has_interesting_extension(candidate) {
-                Some(candidate.to_string())
-            } else {
-                None
-            }
-        })
-        .collect()
+    let mut files = extract_backtick_file_candidates(content);
+    files.extend(
+        content
+            .split_whitespace()
+            .filter_map(normalize_file_candidate),
+    );
+    files.sort();
+    files.dedup();
+    files
 }
 
 fn truncate_summary(content: &str, max_chars: usize) -> String {
@@ -809,6 +840,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn extracts_key_files_from_markdown_paths_and_line_numbers() {
+        let files = collect_key_files(&[ConversationMessage::user_text(
+            "Check `rust/crates/runtime/src/conversation.rs:297` and `rust/crates/api/src/providers/openai_compat.rs:2944` next.",
+        )]);
+        assert!(files.contains(&"rust/crates/runtime/src/conversation.rs".to_string()));
+        assert!(files.contains(&"rust/crates/api/src/providers/openai_compat.rs".to_string()));
+    }
+
+    #[test]
+    fn extracts_key_files_from_windows_paths_and_line_numbers() {
+        let files = collect_key_files(&[ConversationMessage::user_text(
+            r#"Check `E:\ai project\codex\Claude code\claw-code\rust\crates\runtime\src\compact.rs:418` and `rust\crates\api\src\providers\openai_compat.rs:2861` next."#,
+        )]);
+
+        assert!(files.contains(
+            &r#"E:\ai project\codex\Claude code\claw-code\rust\crates\runtime\src\compact.rs"#
+                .to_string()
+        ));
+        assert!(files.contains(&r#"rust\crates\api\src\providers\openai_compat.rs"#.to_string()));
+    }
+
+    #[test]
+    fn deduplicates_key_files_seen_in_backticks_and_whitespace_fallback() {
+        let files = collect_key_files(&[ConversationMessage::user_text(
+            "Check `rust/crates/runtime/src/compact.rs` and rust/crates/runtime/src/compact.rs next.",
+        )]);
+
+        let matches = files
+            .iter()
+            .filter(|file| file.as_str() == "rust/crates/runtime/src/compact.rs")
+            .count();
+        assert_eq!(matches, 1);
     }
 
     #[test]

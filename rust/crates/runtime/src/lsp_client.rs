@@ -32,6 +32,22 @@ impl LspAction {
             _ => None,
         }
     }
+
+    fn supported_capabilities(&self) -> &'static [&'static str] {
+        match self {
+            Self::Diagnostics => &["diagnostics"],
+            Self::Hover => &["hover"],
+            Self::Definition => &["definition", "goto_definition"],
+            Self::References => &["references", "find_references"],
+            Self::Completion => &["completion", "completions"],
+            Self::Symbols => &["symbols", "document_symbols"],
+            Self::Format => &["format", "formatting"],
+        }
+    }
+
+    fn primary_capability(&self) -> &'static str {
+        self.supported_capabilities()[0]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +120,22 @@ pub struct LspServerState {
     pub root_path: Option<String>,
     pub capabilities: Vec<String>,
     pub diagnostics: Vec<LspDiagnostic>,
+}
+
+impl LspServerState {
+    fn supports_action(&self, action: &LspAction) -> bool {
+        if *action == LspAction::Diagnostics || self.capabilities.is_empty() {
+            return true;
+        }
+
+        self.capabilities.iter().any(|capability| {
+            let normalized = capability.trim().to_ascii_lowercase();
+            action
+                .supported_capabilities()
+                .iter()
+                .any(|supported| normalized == *supported)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -281,6 +313,18 @@ impl LspRegistry {
                 server.language, server.status
             ));
         }
+        if !server.supports_action(&lsp_action) {
+            return Err(format!(
+                "LSP server for '{}' does not declare support for '{}' (capabilities: {})",
+                server.language,
+                lsp_action.primary_capability(),
+                if server.capabilities.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    server.capabilities.join(", ")
+                }
+            ));
+        }
 
         // Return structured placeholder — actual LSP JSON-RPC calls would
         // go through the real LSP process here.
@@ -385,7 +429,12 @@ mod tests {
     #[test]
     fn dispatches_hover_action() {
         let registry = LspRegistry::new();
-        registry.register("rust", LspServerStatus::Connected, None, vec![]);
+        registry.register(
+            "rust",
+            LspServerStatus::Connected,
+            None,
+            vec!["hover".into()],
+        );
 
         let result = registry
             .dispatch("hover", Some("src/main.rs"), Some(10), Some(5), None)
@@ -527,18 +576,60 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_non_diagnostics_requires_path() {
+    fn dispatch_rejects_action_not_declared_by_server_capabilities() {
         // given
         let registry = LspRegistry::new();
+        registry.register(
+            "rust",
+            LspServerStatus::Connected,
+            None,
+            vec!["hover".into()],
+        );
 
         // when
-        let result = registry.dispatch("hover", None, Some(1), Some(0), None);
+        let result = registry.dispatch("definition", Some("src/main.rs"), Some(10), Some(5), None);
 
         // then
-        assert_eq!(
-            result.expect_err("path should be required"),
-            "path is required for this LSP action"
+        let error = result.expect_err("missing capability should fail");
+        assert!(error.contains("does not declare support for 'definition'"));
+        assert!(error.contains("hover"));
+    }
+
+    #[test]
+    fn dispatch_allows_action_when_alias_capability_is_declared() {
+        // given
+        let registry = LspRegistry::new();
+        registry.register(
+            "rust",
+            LspServerStatus::Connected,
+            None,
+            vec!["goto_definition".into()],
         );
+
+        // when
+        let result = registry
+            .dispatch("definition", Some("src/main.rs"), Some(10), Some(5), None)
+            .expect("alias capability should satisfy definition dispatch");
+
+        // then
+        assert_eq!(result["action"], "definition");
+        assert_eq!(result["language"], "rust");
+    }
+
+    #[test]
+    fn dispatch_keeps_empty_capabilities_backward_compatible() {
+        // given
+        let registry = LspRegistry::new();
+        registry.register("rust", LspServerStatus::Connected, None, vec![]);
+
+        // when
+        let result = registry
+            .dispatch("hover", Some("src/main.rs"), Some(10), Some(5), None)
+            .expect("empty capability list should remain permissive for placeholder servers");
+
+        // then
+        assert_eq!(result["action"], "hover");
+        assert_eq!(result["status"], "dispatched");
     }
 
     #[test]

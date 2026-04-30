@@ -514,8 +514,15 @@ impl Session {
             text: text.into(),
         };
         self.prompt_history.push(entry);
-        let entry_ref = self.prompt_history.last().expect("entry was just pushed");
-        self.append_persisted_prompt_entry(entry_ref)
+        let persist_result = {
+            let entry_ref = self.prompt_history.last().expect("entry was just pushed");
+            self.append_persisted_prompt_entry(entry_ref)
+        };
+        if let Err(error) = persist_result {
+            self.prompt_history.pop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn render_jsonl_snapshot(&self) -> Result<String, SessionError> {
@@ -1256,6 +1263,21 @@ mod tests {
 
         assert_eq!(restored.messages.len(), 2);
         assert_eq!(restored.messages[0], ConversationMessage::user_text("hi"));
+    }
+
+    #[test]
+    fn prompt_history_rolls_back_when_persisted_append_fails() {
+        let directory = temp_session_path("prompt-history-dir");
+        fs::create_dir_all(&directory).expect("temp directory should be created");
+        let mut session = Session::new().with_persistence_path(directory.clone());
+
+        let error = session
+            .push_prompt_entry("do not keep this")
+            .expect_err("directory persistence path should fail");
+        fs::remove_dir_all(&directory).expect("temp directory should be removable");
+
+        assert!(matches!(error, super::SessionError::Io(_)));
+        assert!(session.prompt_history.is_empty());
     }
 
     #[test]

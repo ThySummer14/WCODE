@@ -36,6 +36,12 @@ pub enum WorkerStatus {
     Failed,
 }
 
+impl WorkerStatus {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Finished | Self::Failed)
+    }
+}
+
 impl std::fmt::Display for WorkerStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -274,6 +280,7 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+        reject_terminal_worker(worker_id, worker.status, "observe terminal output")?;
         let lowered = screen_text.to_ascii_lowercase();
 
         if !worker.trust_gate_cleared && detect_trust_prompt(&lowered) {
@@ -423,6 +430,8 @@ impl WorkerRegistry {
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
 
+        reject_terminal_worker(worker_id, worker.status, "resolve trust")?;
+
         if worker.status != WorkerStatus::TrustRequired {
             return Err(format!(
                 "worker {worker_id} is not waiting on trust; current status: {}",
@@ -457,6 +466,8 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+
+        reject_terminal_worker(worker_id, worker.status, "send prompt")?;
 
         if worker.status != WorkerStatus::ReadyForPrompt {
             return Err(format!(
@@ -516,6 +527,12 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+        if worker.status == WorkerStatus::Finished {
+            return Err(format!(
+                "worker {worker_id} is already in terminal state {}; cannot restart",
+                worker.status
+            ));
+        }
         worker.status = WorkerStatus::Spawning;
         worker.trust_gate_cleared = false;
         worker.last_prompt = None;
@@ -539,6 +556,7 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+        reject_terminal_worker(worker_id, worker.status, "terminate")?;
         worker.status = WorkerStatus::Finished;
         worker.prompt_in_flight = false;
         push_event(
@@ -564,6 +582,7 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+        reject_terminal_worker(worker_id, worker.status, "observe completion")?;
 
         let is_provider_failure =
             (finish_reason == "unknown" && tokens_output == 0) || finish_reason == "error";
@@ -621,6 +640,7 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+        reject_terminal_worker(worker_id, worker.status, "observe startup timeout")?;
 
         let now = now_secs();
         let elapsed = now.saturating_sub(worker.created_at);
@@ -677,6 +697,19 @@ impl WorkerRegistry {
 
         Ok(worker.clone())
     }
+}
+
+fn reject_terminal_worker(
+    worker_id: &str,
+    status: WorkerStatus,
+    action: &str,
+) -> Result<(), String> {
+    if status.is_terminal() {
+        return Err(format!(
+            "worker {worker_id} is already in terminal state {status}; cannot {action}"
+        ));
+    }
+    Ok(())
 }
 
 /// Classify startup failure based on evidence bundle.
@@ -1470,6 +1503,71 @@ mod tests {
             Some(true),
             "is_ready should be true when ReadyForPrompt"
         );
+    }
+
+    #[test]
+    fn terminal_worker_rejects_late_lifecycle_mutations() {
+        let registry = WorkerRegistry::new();
+        let worker = registry.create("/tmp/repo-terminal", &[], true);
+        registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        registry
+            .send_prompt(&worker.worker_id, Some("Run tests"), None)
+            .expect("prompt send should succeed");
+        registry
+            .observe_completion(&worker.worker_id, "stop", 42)
+            .expect("completion observe should succeed");
+
+        let observe_error = registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect_err("finished worker should reject observations");
+        assert!(observe_error.contains("terminal state finished"));
+
+        let completion_error = registry
+            .observe_completion(&worker.worker_id, "error", 0)
+            .expect_err("finished worker should reject completion changes");
+        assert!(completion_error.contains("cannot observe completion"));
+
+        let terminate_error = registry
+            .terminate(&worker.worker_id)
+            .expect_err("finished worker should reject duplicate termination");
+        assert!(terminate_error.contains("cannot terminate"));
+
+        let restart_error = registry
+            .restart(&worker.worker_id)
+            .expect_err("finished worker should reject restart");
+        assert!(restart_error.contains("cannot restart"));
+    }
+
+    #[test]
+    fn failed_worker_can_only_recover_via_restart() {
+        let registry = WorkerRegistry::new();
+        let worker = registry.create("/tmp/repo-failed-restart", &[], true);
+        registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        registry
+            .send_prompt(&worker.worker_id, Some("Run tests"), None)
+            .expect("prompt send should succeed");
+        registry
+            .observe_completion(&worker.worker_id, "unknown", 0)
+            .expect("provider failure should transition to failed");
+
+        let send_error = registry
+            .send_prompt(&worker.worker_id, Some("retry"), None)
+            .expect_err("failed worker should reject prompt send");
+        assert!(send_error.contains("terminal state failed"));
+
+        let restarted = registry
+            .restart(&worker.worker_id)
+            .expect("failed worker should restart explicitly");
+        assert_eq!(restarted.status, WorkerStatus::Spawning);
+        assert!(restarted.last_error.is_none());
+        assert!(restarted
+            .events
+            .iter()
+            .any(|event| event.kind == WorkerEventKind::Restarted));
     }
 
     #[test]

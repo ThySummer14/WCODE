@@ -306,7 +306,8 @@ where
         let probe_input = r#"{"pattern": "*.health-check-probe-"}"#;
         match self.tool_executor.execute("glob_search", probe_input) {
             Ok(_) => Ok(()),
-            Err(e) => Err(format!("Tool executor probe failed: {e}")),
+            Err(error) if error.to_string() == "unknown tool: glob_search" => Ok(()),
+            Err(error) => Err(format!("Tool executor probe failed: {error}")),
         }
     }
 
@@ -720,6 +721,12 @@ fn build_assistant_message(
     let mut usage = None;
 
     for event in events {
+        if finished {
+            return Err(RuntimeError::new(
+                "assistant stream produced events after message stop",
+            ));
+        }
+
         match event {
             AssistantEvent::TextDelta(delta) => text.push_str(&delta),
             AssistantEvent::ToolUse { id, name, input } => {
@@ -1694,6 +1701,49 @@ mod tests {
     }
 
     #[test]
+    fn compaction_health_probe_skips_when_glob_search_is_unavailable() {
+        struct SimpleApi;
+        impl ApiClient for SimpleApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let mut session = Session::new();
+        session.record_compaction("summarized earlier work", 4);
+        session
+            .push_user_text("previous message")
+            .expect("message should append");
+
+        let mut runtime = ConversationRuntime::new(
+            session,
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+
+        let summary = runtime
+            .run_turn("trigger", None)
+            .expect("missing glob_search should not fail health probe");
+        assert_eq!(summary.auto_compaction, None);
+        assert!(
+            runtime
+                .session()
+                .messages
+                .iter()
+                .any(|message| message.role == MessageRole::Assistant),
+            "assistant response should still be recorded"
+        );
+    }
+
+    #[test]
     fn compaction_health_probe_skips_empty_compacted_session() {
         struct SimpleApi;
         impl ApiClient for SimpleApi {
@@ -1759,6 +1809,76 @@ mod tests {
         assert!(error
             .to_string()
             .contains("assistant stream produced no content"));
+    }
+
+    #[test]
+    fn build_assistant_message_preserves_interleaved_text_and_tool_blocks() {
+        let usage = TokenUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+            cache_creation_input_tokens: 2,
+            cache_read_input_tokens: 3,
+        };
+        let cache_event = PromptCacheEvent {
+            unexpected: true,
+            reason: "cache read dropped".to_string(),
+            previous_cache_read_input_tokens: 12,
+            current_cache_read_input_tokens: 5,
+            token_drop: 7,
+        };
+        let events = vec![
+            AssistantEvent::TextDelta("I'll check ".to_string()),
+            AssistantEvent::TextDelta("that.".to_string()),
+            AssistantEvent::ToolUse {
+                id: "tool-1".to_string(),
+                name: "lookup".to_string(),
+                input: r#"{"query":"status"}"#.to_string(),
+            },
+            AssistantEvent::TextDelta("Waiting for the result.".to_string()),
+            AssistantEvent::PromptCache(cache_event.clone()),
+            AssistantEvent::Usage(usage),
+            AssistantEvent::MessageStop,
+        ];
+
+        let (message, returned_usage, prompt_cache_events) =
+            build_assistant_message(events).expect("assistant message should build");
+
+        assert_eq!(returned_usage, Some(usage));
+        assert_eq!(prompt_cache_events, vec![cache_event]);
+        assert_eq!(message.role, MessageRole::Assistant);
+        assert_eq!(message.usage, Some(usage));
+        assert_eq!(
+            message.blocks,
+            vec![
+                ContentBlock::Text {
+                    text: "I'll check that.".to_string(),
+                },
+                ContentBlock::ToolUse {
+                    id: "tool-1".to_string(),
+                    name: "lookup".to_string(),
+                    input: r#"{"query":"status"}"#.to_string(),
+                },
+                ContentBlock::Text {
+                    text: "Waiting for the result.".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn build_assistant_message_rejects_events_after_message_stop() {
+        let events = vec![
+            AssistantEvent::TextDelta("done".to_string()),
+            AssistantEvent::MessageStop,
+            AssistantEvent::TextDelta("late".to_string()),
+        ];
+
+        let error = build_assistant_message(events)
+            .expect_err("assistant messages should reject late stream events");
+
+        assert!(error
+            .to_string()
+            .contains("assistant stream produced events after message stop"));
     }
 
     #[test]

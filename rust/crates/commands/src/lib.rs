@@ -42,6 +42,23 @@ impl CommandRegistry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashCommandMaturity {
+    Stable,
+    RuntimeDispatched,
+    CompatibilityStub,
+}
+
+impl SlashCommandMaturity {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::RuntimeDispatched => "runtime-dispatched",
+            Self::CompatibilityStub => "compatibility-stub",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCommandSpec {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -96,7 +113,9 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         name: "permissions",
         aliases: &[],
         summary: "Show or switch the active permission mode",
-        argument_hint: Some("[read-only|workspace-write|danger-full-access]"),
+        argument_hint: Some(
+            "[read-only|plan|default|workspace-write|acceptEdits|auto|danger-full-access|dontAsk]",
+        ),
         resume_supported: false,
     },
     SlashCommandSpec {
@@ -1530,22 +1549,24 @@ fn parse_permissions_mode(args: &[&str]) -> Result<Option<String>, SlashCommandP
     let mode = optional_single_arg(
         "permissions",
         args,
-        "[read-only|workspace-write|danger-full-access]",
+        "[read-only|plan|default|workspace-write|acceptEdits|auto|danger-full-access|dontAsk]",
     )?;
     if let Some(mode) = mode {
-        if matches!(
-            mode.as_str(),
-            "read-only" | "workspace-write" | "danger-full-access"
-        ) {
-            return Ok(Some(mode));
-        }
-        return Err(command_error(
-            &format!(
-                "Unsupported /permissions mode '{mode}'. Use read-only, workspace-write, or danger-full-access."
-            ),
-            "permissions",
-            "/permissions [read-only|workspace-write|danger-full-access]",
-        ));
+        let canonical = match mode.as_str() {
+            "read-only" | "plan" | "default" => "read-only",
+            "workspace-write" | "acceptEdits" | "auto" => "workspace-write",
+            "danger-full-access" | "dontAsk" => "danger-full-access",
+            _ => {
+                return Err(command_error(
+                    &format!(
+                        "Unsupported /permissions mode '{mode}'. Use read-only/plan, workspace-write/acceptEdits, or danger-full-access/dontAsk."
+                    ),
+                    "permissions",
+                    "/permissions [read-only|plan|default|workspace-write|acceptEdits|auto|danger-full-access|dontAsk]",
+                ));
+            }
+        };
+        return Ok(Some(canonical.to_string()));
     }
 
     Ok(None)
@@ -1851,6 +1872,8 @@ fn slash_command_detail_lines(spec: &SlashCommandSpec) -> Vec<String> {
                 .join(", ")
         ));
     }
+    let maturity = slash_command_maturity(spec.name).label();
+    lines.push(format!("  Maturity         {maturity}"));
     if spec.resume_supported {
         lines.push("  Resume           Supported with --resume SESSION.jsonl".to_string());
     }
@@ -1895,6 +1918,18 @@ fn slash_command_category(name: &str) -> &'static str {
     }
 }
 
+fn slash_command_maturity(name: &str) -> SlashCommandMaturity {
+    match name {
+        "help" | "compact" | "config" | "mcp" | "memory" | "session" | "plugin" | "agents"
+        | "skills" | "doctor" | "history" => SlashCommandMaturity::Stable,
+        "status" | "sandbox" | "model" | "permissions" | "clear" | "cost" | "resume" | "init"
+        | "diff" | "version" | "export" | "commit" | "pr" | "issue" => {
+            SlashCommandMaturity::RuntimeDispatched
+        }
+        _ => SlashCommandMaturity::CompatibilityStub,
+    }
+}
+
 fn format_slash_command_help_line(spec: &SlashCommandSpec) -> String {
     let name = slash_command_usage(spec);
     let alias_suffix = if spec.aliases.is_empty() {
@@ -1914,7 +1949,15 @@ fn format_slash_command_help_line(spec: &SlashCommandSpec) -> String {
     } else {
         ""
     };
-    format!("  {name:<66} {}{alias_suffix}{resume}", spec.summary)
+    let maturity = match slash_command_maturity(spec.name) {
+        SlashCommandMaturity::Stable => "",
+        SlashCommandMaturity::RuntimeDispatched => " [runtime]",
+        SlashCommandMaturity::CompatibilityStub => " [compat]",
+    };
+    format!(
+        "  {name:<66} {}{alias_suffix}{resume}{maturity}",
+        spec.summary
+    )
 }
 
 fn levenshtein_distance(left: &str, right: &str) -> usize {
@@ -1999,7 +2042,9 @@ pub fn render_slash_command_help_filtered(exclude: &[&str]) -> String {
     let mut lines = vec![
         "Slash commands".to_string(),
         "  Start here        /status, /diff, /agents, /skills, /commit".to_string(),
-        "  [resume]          also works with --resume SESSION.jsonl".to_string(),
+        "  [runtime]         parsed here, executed by the CLI/runtime layer".to_string(),
+        "  [compat]          compatibility/discoverability entry; may return not implemented"
+            .to_string(),
         String::new(),
     ];
 
@@ -2032,7 +2077,9 @@ pub fn render_slash_command_help() -> String {
     let mut lines = vec![
         "Slash commands".to_string(),
         "  Start here        /status, /diff, /agents, /skills, /commit".to_string(),
-        "  [resume]          also works with --resume SESSION.jsonl".to_string(),
+        "  [runtime]         parsed here, executed by the CLI/runtime layer".to_string(),
+        "  [compat]          compatibility/discoverability entry; may return not implemented"
+            .to_string(),
         String::new(),
     ];
 
@@ -4400,6 +4447,24 @@ mod tests {
             }))
         );
         assert_eq!(
+            SlashCommand::parse("/permissions plan"),
+            Ok(Some(SlashCommand::Permissions {
+                mode: Some("read-only".to_string()),
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/permissions acceptEdits"),
+            Ok(Some(SlashCommand::Permissions {
+                mode: Some("workspace-write".to_string()),
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/permissions dontAsk"),
+            Ok(Some(SlashCommand::Permissions {
+                mode: Some("danger-full-access".to_string()),
+            }))
+        );
+        assert_eq!(
             SlashCommand::parse("/clear"),
             Ok(Some(SlashCommand::Clear { confirm: false }))
         );
@@ -4569,10 +4634,10 @@ mod tests {
 
         // then
         assert!(error.contains(
-            "Unsupported /permissions mode 'admin'. Use read-only, workspace-write, or danger-full-access."
+            "Unsupported /permissions mode 'admin'. Use read-only/plan, workspace-write/acceptEdits, or danger-full-access/dontAsk."
         ));
         assert!(error.contains(
-            "  Usage            /permissions [read-only|workspace-write|danger-full-access]"
+            "  Usage            /permissions [read-only|plan|default|workspace-write|acceptEdits|auto|danger-full-access|dontAsk]"
         ));
     }
 
@@ -4667,7 +4732,10 @@ mod tests {
     fn renders_help_from_shared_specs() {
         let help = render_slash_command_help();
         assert!(help.contains("Start here        /status, /diff, /agents, /skills, /commit"));
-        assert!(help.contains("[resume]          also works with --resume SESSION.jsonl"));
+        assert!(help.contains("[runtime]         parsed here, executed by the CLI/runtime layer"));
+        assert!(help.contains(
+            "[compat]          compatibility/discoverability entry; may return not implemented"
+        ));
         assert!(help.contains("Session"));
         assert!(help.contains("Tools"));
         assert!(help.contains("Config"));
@@ -4684,7 +4752,7 @@ mod tests {
         assert!(help.contains("/teleport <symbol-or-path>"));
         assert!(help.contains("/debug-tool-call"));
         assert!(help.contains("/model [model]"));
-        assert!(help.contains("/permissions [read-only|workspace-write|danger-full-access]"));
+        assert!(help.contains("/permissions [read-only|plan|default|workspace-write|acceptEdits|auto|danger-full-access|dontAsk]"));
         assert!(help.contains("/clear [--confirm]"));
         assert!(help.contains("/cost"));
         assert!(help.contains("/resume <session-path>"));
@@ -4770,6 +4838,7 @@ mod tests {
         assert!(help.contains("Summary          Manage Claw Code plugins"));
         assert!(help.contains("Aliases          /plugins, /marketplace"));
         assert!(help.contains("Category         Tools"));
+        assert!(help.contains("Maturity         stable"));
     }
 
     #[test]
@@ -4778,6 +4847,7 @@ mod tests {
         assert!(help.contains("/mcp"));
         assert!(help.contains("Summary          Inspect configured MCP servers"));
         assert!(help.contains("Category         Tools"));
+        assert!(help.contains("Maturity         stable"));
         assert!(help.contains("Resume           Supported with --resume SESSION.jsonl"));
     }
 
@@ -5668,6 +5738,43 @@ mod tests {
         );
         assert!(listed.contains("User config roots:"));
         assert!(listed.contains("help · Helpful skill"));
+
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(install_root);
+    }
+
+    #[test]
+    fn installs_repo_skill_exemplar() {
+        let workspace = temp_dir("skills-exemplar-workspace");
+        let install_root = temp_dir("skills-exemplar-install-root");
+        let source_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("skills")
+            .join("code-review-checklist");
+
+        let installed = super::install_skill_into(
+            source_root.to_str().expect("utf8 skill path"),
+            &workspace,
+            &install_root,
+        )
+        .expect("repo skill exemplar should install");
+
+        assert_eq!(installed.invocation_name, "code-review-checklist");
+        assert!(installed.installed_path.join("SKILL.md").is_file());
+
+        let roots = vec![SkillRoot {
+            source: DefinitionSource::UserCodexHome,
+            path: install_root.clone(),
+            origin: SkillOrigin::SkillsDir,
+        }];
+        let listed = render_skills_report(
+            &load_skills_from_roots(&roots).expect("installed exemplar should load"),
+        );
+        assert!(listed.contains(
+            "code-review-checklist · Review a small change for scope, tests, and user-facing behavior."
+        ));
 
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(install_root);

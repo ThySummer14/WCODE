@@ -1,6 +1,6 @@
 # Parity Status — claw-code Rust Port
 
-Last updated: 2026-04-03
+Last updated: 2026-04-29
 
 ## Mock parity harness — milestone 1
 
@@ -51,7 +51,7 @@ Hashes below come from `git log --oneline`. Merge line counts come from `git sho
 | **bash** | `runtime::bash` 283 LOC | subprocess exec, timeout, background, sandbox — **strong parity**. 9/9 requested validation submodules are now tracked as complete via `36dac6c`, with on-main sandbox + permission enforcement runtime support |
 | **read_file** | `runtime::file_ops` | offset/limit read — **good parity** |
 | **write_file** | `runtime::file_ops` | file create/overwrite — **good parity** |
-| **edit_file** | `runtime::file_ops` | old/new string replacement — **good parity**. Missing: replace_all was recently added |
+| **edit_file** | `runtime::file_ops` | old/new string replacement with `replace_all` support — **good parity** |
 | **glob_search** | `runtime::file_ops` | glob pattern matching — **good parity** |
 | **grep_search** | `runtime::file_ops` | ripgrep-style search — **good parity** |
 | **WebFetch** | `tools` | URL fetch + content extraction — **moderate parity** (need to verify content truncation, redirect handling vs upstream) |
@@ -94,11 +94,11 @@ Hashes below come from `git log --oneline`. Merge line counts come from `git sho
 | **RemoteTrigger** | stub | needs HTTP client |
 | **TestingPermission** | stub | test-only, low priority |
 
-## Slash Commands: 67/141 upstream entries
+## Slash Commands: broad registry with maturity labels
 
-- 27 original specs (pre-today) — all with real handlers
-- 40 new specs — parse + stub handler ("not yet implemented")
-- Remaining ~74 upstream entries are internal modules/dialogs/steps, not user `/commands`
+- Stable commands have local handlers; runtime-dispatched and compatibility entries are labeled in `/help`.
+- Broad upstream parity entries remain discoverability surfaces until promoted to local handlers.
+- Tool discovery exposes `tool_details` with maturity, source, and required permission metadata.
 
 ### Behavioral Feature Checkpoints (completed work + remaining gaps)
 
@@ -125,10 +125,10 @@ Harness note: read_file, grep_search, write_file allow/deny, and multi-tool same
 
 **Config/Plugin/MCP flows:**
 - [x] Full MCP server lifecycle (connect, list tools, call tool, disconnect)
-- [ ] Plugin install/enable/disable/uninstall full flow
-- [ ] Config merge precedence (user > project > local)
+- [x] Plugin install/list/enable/disable/update/uninstall flow for local and bundled plugins
+- [x] Config merge precedence (defaults, user/project/local config sections)
 
-Harness note: external plugin discovery + execution is now covered via `plugin_tool_roundtrip`; MCP lifecycle landed in `cc0f92e`, while plugin lifecycle + config merge precedence remain open.
+Harness note: external plugin discovery + execution is covered via `plugin_tool_roundtrip`; bundled plugin and skill exemplars now live under `crates/plugins/bundled/example-bundled/` and `examples/skills/code-review-checklist/`.
 
 ## Runtime Behavioral Gaps
 

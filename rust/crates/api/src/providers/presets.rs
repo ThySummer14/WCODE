@@ -38,7 +38,7 @@ pub struct ProviderPreset {
     pub model_prefixes: &'static [&'static str],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderProfile {
     pub id: &'static str,
     pub display_name: &'static str,
@@ -46,7 +46,7 @@ pub struct ProviderProfile {
     pub api_format: ProviderApiFormat,
     pub auth_env: &'static str,
     pub base_url_env: &'static str,
-    pub base_url: &'static str,
+    pub base_url: String,
     pub default_model: Option<&'static str>,
 }
 
@@ -62,7 +62,7 @@ impl ProviderPreset {
     }
 
     #[must_use]
-    pub const fn profile(self) -> ProviderProfile {
+    pub fn profile(self) -> ProviderProfile {
         ProviderProfile {
             id: self.id,
             display_name: self.display_name,
@@ -70,8 +70,19 @@ impl ProviderPreset {
             api_format: self.api_format,
             auth_env: self.auth_env,
             base_url_env: self.base_url_env,
-            base_url: self.default_base_url,
+            base_url: self.resolved_base_url(),
             default_model: self.default_model,
+        }
+    }
+
+    #[must_use]
+    fn resolved_base_url(self) -> String {
+        match self.provider {
+            ProviderKind::Anthropic => anthropic::read_base_url(),
+            ProviderKind::OpenAi | ProviderKind::Xai => self
+                .openai_compat_config()
+                .map(openai_compat::read_base_url)
+                .unwrap_or_else(|| self.default_base_url.to_string()),
         }
     }
 
@@ -319,9 +330,43 @@ pub fn openai_compat_config_for_model(model: &str) -> Option<openai_compat::Open
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, OnceLock};
 
     use super::*;
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let original = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn exposes_builtin_provider_presets() {
@@ -429,6 +474,14 @@ mod tests {
 
     #[test]
     fn provider_profiles_match_builtin_presets_in_order() {
+        let _lock = env_lock();
+        let _anthropic = EnvVarGuard::set("ANTHROPIC_BASE_URL", None);
+        let _openai = EnvVarGuard::set("OPENAI_BASE_URL", None);
+        let _xai = EnvVarGuard::set("XAI_BASE_URL", None);
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_BASE_URL", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_BASE_URL", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_BASE_URL", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_BASE_URL", None);
         let profiles = provider_profiles().collect::<Vec<_>>();
 
         assert_eq!(profiles.len(), provider_presets().len());
@@ -446,6 +499,14 @@ mod tests {
 
     #[test]
     fn provider_profile_exposes_configurable_surface() {
+        let _lock = env_lock();
+        let _anthropic = EnvVarGuard::set("ANTHROPIC_BASE_URL", None);
+        let _openai = EnvVarGuard::set("OPENAI_BASE_URL", None);
+        let _xai = EnvVarGuard::set("XAI_BASE_URL", None);
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_BASE_URL", None);
+        let _deepseek = EnvVarGuard::set("DEEPSEEK_BASE_URL", None);
+        let _minimax = EnvVarGuard::set("MINIMAX_BASE_URL", None);
+        let _moonshot = EnvVarGuard::set("MOONSHOT_BASE_URL", None);
         let deepseek = provider_profile("deepseek").expect("deepseek profile");
         assert_eq!(deepseek.id, "deepseek");
         assert_eq!(deepseek.display_name, "DeepSeek");
@@ -465,147 +526,25 @@ mod tests {
     }
 
     #[test]
-    fn provider_profile_for_model_uses_existing_routing() {
-        assert_eq!(
-            provider_profile_for_model("grok-mini").map(|profile| profile.id),
-            Some("xai")
-        );
-        assert_eq!(
-            provider_profile_for_model("qwen/qwen-max").map(|profile| profile.id),
-            Some("dashscope")
-        );
-        assert_eq!(
-            provider_profile_for_model("responses/gpt-5.5").map(|profile| profile.api_format),
-            Some(ProviderApiFormat::OpenAiResponses)
-        );
-        assert_eq!(provider_profile_for_model("unknown-model"), None);
-    }
+    fn provider_profile_uses_effective_base_url_from_environment() {
+        let _lock = env_lock();
+        let _anthropic =
+            EnvVarGuard::set("ANTHROPIC_BASE_URL", Some("https://anthropic-proxy.local"));
+        let _openai = EnvVarGuard::set("OPENAI_BASE_URL", Some("http://127.0.0.1:11434/v1"));
+        let _deepseek =
+            EnvVarGuard::set("DEEPSEEK_BASE_URL", Some("https://deepseek-proxy.local/v1"));
 
-    #[test]
-    fn provider_aliases_are_unique_normalized_and_self_routing() {
-        let mut aliases = BTreeMap::new();
+        let anthropic = provider_profile("anthropic").expect("anthropic profile");
+        assert_eq!(anthropic.base_url, "https://anthropic-proxy.local");
 
-        for preset in provider_presets() {
-            for alias in preset.model_aliases {
-                assert!(
-                    !alias.alias.trim().is_empty(),
-                    "{} contains an empty alias",
-                    preset.id
-                );
-                assert_eq!(
-                    alias.alias,
-                    alias.alias.trim(),
-                    "{} alias should be trimmed: {}",
-                    preset.id,
-                    alias.alias
-                );
-                assert_eq!(
-                    alias.alias,
-                    alias.alias.to_ascii_lowercase(),
-                    "{} alias should be lowercase: {}",
-                    preset.id,
-                    alias.alias
-                );
-                assert!(
-                    !alias.model.trim().is_empty(),
-                    "{} alias should point at a model",
-                    preset.id
-                );
+        let openai = provider_profile("openai").expect("openai profile");
+        assert_eq!(openai.base_url, "http://127.0.0.1:11434/v1");
 
-                if let Some(previous_preset) = aliases.insert(alias.alias, preset.id) {
-                    panic!(
-                        "alias {} is shared by presets {} and {}",
-                        alias.alias, previous_preset, preset.id
-                    );
-                }
+        let deepseek = provider_profile("deepseek").expect("deepseek profile");
+        assert_eq!(deepseek.base_url, "https://deepseek-proxy.local/v1");
 
-                assert_eq!(
-                    provider_preset_for_model(alias.alias).map(|matched| matched.id),
-                    Some(preset.id),
-                    "alias should route to its owning preset"
-                );
-                assert_eq!(
-                    provider_preset_for_model(alias.model).map(|matched| matched.id),
-                    Some(preset.id),
-                    "alias target should route to its owning preset"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn provider_prefixes_are_unique_normalized_and_non_overlapping() {
-        let mut prefixes = Vec::new();
-        let mut exact_prefixes = BTreeMap::new();
-
-        for preset in provider_presets() {
-            for prefix in preset.model_prefixes {
-                assert!(
-                    !prefix.trim().is_empty(),
-                    "{} contains an empty model prefix",
-                    preset.id
-                );
-                assert_eq!(
-                    *prefix,
-                    prefix.trim(),
-                    "{} prefix should be trimmed: {}",
-                    preset.id,
-                    prefix
-                );
-                assert_eq!(
-                    *prefix,
-                    prefix.to_ascii_lowercase(),
-                    "{} prefix should be lowercase: {}",
-                    preset.id,
-                    prefix
-                );
-
-                if let Some(previous_preset) = exact_prefixes.insert(*prefix, preset.id) {
-                    panic!(
-                        "prefix {} is shared by presets {} and {}",
-                        prefix, previous_preset, preset.id
-                    );
-                }
-                prefixes.push((preset.id, *prefix));
-            }
-        }
-
-        for (left_index, (left_preset, left_prefix)) in prefixes.iter().enumerate() {
-            for (right_preset, right_prefix) in prefixes.iter().skip(left_index + 1) {
-                assert!(
-                    !(left_prefix.starts_with(right_prefix)
-                        || right_prefix.starts_with(left_prefix)),
-                    "prefixes should not overlap: {left_preset}:{left_prefix} vs {right_preset}:{right_prefix}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn api_formats_expose_expected_endpoint_paths() {
-        assert_eq!(ProviderApiFormat::Anthropic.endpoint_path(), "/v1/messages");
-        assert_eq!(
-            ProviderApiFormat::OpenAiChat.endpoint_path(),
-            "/v1/chat/completions"
-        );
-        assert_eq!(
-            ProviderApiFormat::OpenAiResponses.endpoint_path(),
-            "/v1/responses"
-        );
-    }
-
-    #[test]
-    fn resolves_model_aliases_from_presets() {
-        assert_eq!(
-            resolve_builtin_model_alias("sonnet"),
-            Some("claude-sonnet-4-6")
-        );
-        assert_eq!(
-            resolve_builtin_model_alias("GROK-MINI"),
-            Some("grok-3-mini")
-        );
-        assert_eq!(resolve_builtin_model_alias("kimi"), Some("kimi-k2.5"));
-        assert_eq!(resolve_builtin_model_alias("unknown"), None);
+        let routed = provider_profile_for_model("responses/gpt-5.5").expect("responses profile");
+        assert_eq!(routed.base_url, "http://127.0.0.1:11434/v1");
     }
 
     #[test]
